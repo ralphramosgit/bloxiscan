@@ -1,0 +1,44 @@
+1976 video frames, 396 sampled, 193 kept -> work/plush_toy/images
+
+
+
+
+((.venv) ) ralph /Users/ralph/workspace/bloxiscan (main*) % colmap model_analyzer --path work/plush_toy/sparse/0
+
+I20261201 16:28:31.393554 0x2067bd300 model.cc:434] Rigs: 193
+I20261201 16:28:31.393937 0x2067bd300 model.cc:435] Cameras: 193
+I20261201 16:28:31.393941 0x2067bd300 model.cc:436] Frames: 193
+I20261201 16:28:31.393943 0x2067bd300 model.cc:437] Registered frames: 193
+I20261201 16:28:31.393945 0x2067bd300 model.cc:439] Images: 193
+I20261201 16:28:31.393946 0x2067bd300 model.cc:440] Registered images: 193
+I20261201 16:28:31.393948 0x2067bd300 model.cc:442] Points: 73744
+I20261201 16:28:31.393950 0x2067bd300 model.cc:443] Observations: 551089
+I20261201 16:28:31.393956 0x2067bd300 model.cc:445] Mean track length: 7.473001
+I20261201 16:28:31.393962 0x2067bd300 model.cc:447] Mean observations per image: 2855.383420
+I20261201 16:28:31.393966 0x2067bd300 model.cc:450] Mean reprojection error: 0.697865px
+
+*) % swift scripts/make_masks.swift work/plush_toy/dense/0/images work/plush_toy/masks
+
+  25/193
+  50/193
+  75/193
+  100/193
+  125/193
+  150/193
+  175/193
+Wrote 193 masks to /Users/ralph/workspace/bloxiscan/work/plush_toy/masks (0 frames without a subject, 0 with more than one)
+
+
+
+ept 65,912 points near the orbit center (radius 2.290)
+Table plane: 41% of points; keeping 34,557 above it
+Object cut-out: 14,793 points inside a cylinder of radius 0.541 around the object's axis
+Carved from 193 masks: 488,434 voxels (134x160x107), 28,314 surface points (9.8s)
+Poisson depth 8: 93,760 triangles (0.6s)
+Largest piece: 93,760 triangles, filled 0 holes, watertight=True
+Scale from real height 0.12 m: s = 0.09948
+  QEM: 53760 faces left
+Simplified (ours) to 20,000 triangles in 3.1s, watertight=True, euler=2
+Texture 1024x1024 from 193 frames: 85% of the surface seen, the rest filled from its neighbours (10.6s)
+Size (x, y, z): 0.156, 0.120, 0.127 m
+Wrote out/plush_toy/model.glb  (import into Roblox Studio with units = meters)

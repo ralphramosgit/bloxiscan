@@ -27,3 +27,48 @@ I20261126 19:13:48.016842 0x203aad300 model.cc:450] Mean reprojection error: 0.7
 
 
 python scripts/make_mesh.py work/conditioner_bottle/points.ply --out out/conditioner_bottle --depth 8 --no-cluster --cameras work/conditioner_bottle/dense/0/sparse_txt --real-height 0.14605
+
+
+
+
+
+CONDITIONER BOTTLE 2:
+
+
+python scripts/extract_frames.py data/conditioner_bottle2.mov work/conditioner_bottle2/images --fps 3
+
+
+
+
+2051 video frames, 411 sampled, 199 kept -> work/conditioner_bottle2/images
+
+
+results
+colmap model_analyzer --path work/conditioner_bottle2/sparse/0
+0           project.ini
+I20261126 20:40:39.743052 0x203aad300 model.cc:434] Rigs: 199
+I20261126 20:40:39.743378 0x203aad300 model.cc:435] Cameras: 199
+I20261126 20:40:39.743381 0x203aad300 model.cc:436] Frames: 199
+I20261126 20:40:39.743383 0x203aad300 model.cc:437] Registered frames: 199
+I20261126 20:40:39.743385 0x203aad300 model.cc:439] Images: 199
+I20261126 20:40:39.743386 0x203aad300 model.cc:440] Registered images: 199
+I20261126 20:40:39.743388 0x203aad300 model.cc:442] Points: 14538
+I20261126 20:40:39.743389 0x203aad300 model.cc:443] Observations: 183464
+I20261126 20:40:39.743396 0x203aad300 model.cc:445] Mean track length: 12.619618
+I20261126 20:40:39.743401 0x203aad300 model.cc:447] Mean observations per image: 921.929648
+I20261126 20:40:39.743408 0x203aad300 model.cc:450] Mean reprojection error: 0.971893px
+
+
+
+after running to create the glb
+Loaded 14,538 points
+Kept 9,941 points near the orbit center (radius 2.078)
+Table plane: 35% of points; keeping 5,004 above it
+Object cut-out: 927 points inside a cylinder of radius 0.294 around the object's axis
+No normals in the input: estimating them...
+Poisson depth 6: 5,874 triangles (0.1s)
+Largest piece: 6,074 triangles, filled 2 holes, watertight=True
+Scale from real height 0.146 m: s = 0.18039
+Simplified (ours) to 6,074 triangles in 0.0s, watertight=True, euler=2
+Size (x, y, z): 0.126, 0.146, 0.130 m
+Wrote out/conditioner_bottle2/model.glb  (import into Roblox Studio with units = meters)
