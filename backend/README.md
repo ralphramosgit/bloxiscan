@@ -30,17 +30,14 @@ Live (us-west-2):
 
 - Site on Vercel: https://bloxiscan.vercel.app (project `ralph-ramos-projects/bloxiscan`, root directory `web`,
   `NEXT_PUBLIC_API_URL` set for production). Vercel builds it from GitHub on every push to `main`.
-- The same site on CloudFront: https://d1tldna6zvzy9k.cloudfront.net (published by the workflow below)
 - API: https://6uixrsw2z7.execute-api.us-west-2.amazonaws.com
 
-Only the sites in the stack parameter `ExtraOrigins` (plus the CloudFront one) may call the API and
-upload to S3. To serve the site from another domain, add it there and run `infra/deploy.sh`.
+Only the sites in the stack parameter `SiteOrigins` may call the API and upload to S3. To serve the site from another domain, add it there and run `infra/deploy.sh`.
 
 ## Deploying
 
 Pushing to `main` deploys. The workflow tests the pipeline, builds and pushes the worker image when
-pipeline code changed, updates the stack, then builds the site with `NEXT_PUBLIC_API_URL` set and
-publishes it. GitHub signs in to AWS as the role `bloxiscan-github-deploy` through OIDC (repo
+pipeline code changed, then updates the stack. Vercel deploys the site from the same push. GitHub signs in to AWS as the role `bloxiscan-github-deploy` through OIDC (repo
 secret `AWS_DEPLOY_ROLE_ARN`), so no AWS keys are stored in GitHub. To rerun it by hand: Actions →
 Deploy → Run workflow.
 
@@ -60,8 +57,9 @@ That user and the GitHub role share one policy, `bloxiscan-deploy`. It reaches o
 | Service | Cost |
 |---|---|
 | GPU (Batch, on-demand g4dn.xlarge ≈ $0.53/h) | ≈ $0.10–0.15 per scan (5 min to start the machine, ≈ 8 min to scan). $0 while idle. |
-| Lambda, API Gateway, DynamoDB (on-demand), CloudFront | Free tier at this volume |
+| Lambda, API Gateway, DynamoDB (on-demand) | Free tier at this volume |
 | S3 | Cents: videos are deleted after the scan (and after 2 days at most), GLBs after 30 days |
+| Site (Vercel Hobby) | $0 |
 | Worker image | $0: ECR Public stores up to 50 GB free, and pulls into AWS are free |
 | Logs | 14-day retention, well inside the free 5 GB |
 

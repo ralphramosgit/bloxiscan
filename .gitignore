@@ -4,6 +4,8 @@ out/
 results/
 *.mov
 *.mp4
+# ...except the site's own example video
+!web/public/**/*.mp4
 __pycache__/
 .pytest_cache/
 .venv/

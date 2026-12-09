@@ -3,7 +3,7 @@ Description: >-
   Bloxiscan backend and site. The browser uploads a video straight to S3, the API
   (API Gateway + Lambda) queues an AWS Batch job on a GPU instance that exists only
   while a scan runs, and the worker writes the GLB back to S3 and its progress to
-  DynamoDB. The static site is served from S3 through CloudFront.
+  DynamoDB. The site itself is hosted on Vercel (project ralph-ramos-projects/bloxiscan).
   Deploy: .github/workflows/deploy.yml (or the commands in backend/README.md).
 
 Parameters:
@@ -24,12 +24,12 @@ Parameters:
     Type: Number
     Default: 10
     Description: GPU jobs allowed per UTC day, the cap on what a public URL can cost
-  ExtraOrigins:
+  SiteOrigins:
     Type: String
-    Default: http://localhost:3000,https://bloxiscan.vercel.app,https://bloxiscan-ralph-ramos-projects.vercel.app
+    Default: https://bloxiscan.vercel.app,https://bloxiscan-ralph-ramos-projects.vercel.app,http://localhost:3000
     Description: >-
-      Comma-separated sites, besides the CloudFront one, allowed to call the API and
-      upload to S3 (CORS): `npm run dev` and the Vercel deployment
+      Comma-separated sites allowed to call the API and upload to S3 (CORS): the Vercel
+      deployment and `npm run dev`
 
 Resources:
   # ------------------------------------------------------------------ storage
@@ -46,7 +46,7 @@ Resources:
         Rules: [{ObjectOwnership: BucketOwnerEnforced}]
       CorsConfiguration:
         CorsRules:
-          - AllowedOrigins: !Split [",", !Sub "https://${WebDistribution.DomainName},${ExtraOrigins}"]
+          - AllowedOrigins: !Split [",", !Ref SiteOrigins]
             AllowedMethods: [PUT, GET, HEAD]
             AllowedHeaders: ["*"]
             ExposedHeaders: [ETag, Content-Length, Content-Type]
@@ -157,7 +157,7 @@ Resources:
       Name: bloxiscan-api
       ProtocolType: HTTP
       CorsConfiguration:
-        AllowOrigins: !Split [",", !Sub "https://${WebDistribution.DomainName},${ExtraOrigins}"]
+        AllowOrigins: !Split [",", !Ref SiteOrigins]
         AllowMethods: [GET, POST]
         AllowHeaders: [content-type]
         MaxAge: 3600
@@ -358,98 +358,10 @@ Resources:
             awslogs-region: !Ref AWS::Region
             awslogs-stream-prefix: scan
 
-  # --------------------------------------------------------------------- site
-  WebBucket:
-    Type: AWS::S3::Bucket
-    Properties:
-      BucketName: !Sub bloxiscan-web-${AWS::AccountId}
-      PublicAccessBlockConfiguration:
-        BlockPublicAcls: true
-        BlockPublicPolicy: true
-        IgnorePublicAcls: true
-        RestrictPublicBuckets: true
-      OwnershipControls:
-        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
-
-  WebOriginAccess:
-    Type: AWS::CloudFront::OriginAccessControl
-    Properties:
-      OriginAccessControlConfig:
-        Name: bloxiscan-web
-        OriginAccessControlOriginType: s3
-        SigningBehavior: always
-        SigningProtocol: sigv4
-
-  # Next's static export writes how-it-works/index.html; serve it at /how-it-works/
-  IndexRewrite:
-    Type: AWS::CloudFront::Function
-    Properties:
-      Name: bloxiscan-index-rewrite
-      AutoPublish: true
-      FunctionConfig: {Comment: "/path/ -> /path/index.html", Runtime: cloudfront-js-2.0}
-      FunctionCode: |
-        function handler(event) {
-          var r = event.request;
-          if (r.uri.endsWith('/')) {
-            r.uri += 'index.html';
-          } else if (r.uri.split('/').pop().indexOf('.') === -1) {
-            r.uri += '/index.html';
-          }
-          return r;
-        }
-
-  WebDistribution:
-    Type: AWS::CloudFront::Distribution
-    Properties:
-      DistributionConfig:
-        Enabled: true
-        Comment: Bloxiscan site
-        DefaultRootObject: index.html
-        HttpVersion: http2and3
-        PriceClass: PriceClass_100
-        Origins:
-          - Id: web
-            DomainName: !GetAtt WebBucket.RegionalDomainName
-            OriginAccessControlId: !GetAtt WebOriginAccess.Id
-            S3OriginConfig: {OriginAccessIdentity: ""}
-        DefaultCacheBehavior:
-          TargetOriginId: web
-          ViewerProtocolPolicy: redirect-to-https
-          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # Managed-CachingOptimized
-          Compress: true
-          FunctionAssociations:
-            - EventType: viewer-request
-              FunctionARN: !GetAtt IndexRewrite.FunctionMetadata.FunctionARN
-        CustomErrorResponses:
-          - {ErrorCode: 403, ResponseCode: 404, ResponsePagePath: /404.html, ErrorCachingMinTTL: 60}
-          - {ErrorCode: 404, ResponseCode: 404, ResponsePagePath: /404.html, ErrorCachingMinTTL: 60}
-      Tags: [{Key: app, Value: bloxiscan}]
-
-  WebBucketPolicy:
-    Type: AWS::S3::BucketPolicy
-    Properties:
-      Bucket: !Ref WebBucket
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: {Service: cloudfront.amazonaws.com}
-            Action: s3:GetObject
-            Resource: !Sub "${WebBucket.Arn}/*"
-            Condition:
-              StringEquals:
-                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${WebDistribution}
-
 Outputs:
   ApiUrl:
     Description: NEXT_PUBLIC_API_URL for the site
     Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
-  SiteUrl:
-    Value: !Sub https://${WebDistribution.DomainName}
-  WebBucket:
-    Value: !Ref WebBucket
-  DistributionId:
-    Value: !Ref WebDistribution
   DataBucket:
     Value: !Ref DataBucket
   JobQueue:
