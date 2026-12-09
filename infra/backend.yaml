@@ -24,10 +24,12 @@ Parameters:
     Type: Number
     Default: 10
     Description: GPU jobs allowed per UTC day, the cap on what a public URL can cost
-  DevOrigin:
+  ExtraOrigins:
     Type: String
-    Default: http://localhost:3000
-    Description: extra CORS origin for `npm run dev`
+    Default: http://localhost:3000,https://bloxiscan.vercel.app,https://bloxiscan-ralph-ramos-projects.vercel.app
+    Description: >-
+      Comma-separated sites, besides the CloudFront one, allowed to call the API and
+      upload to S3 (CORS): `npm run dev` and the Vercel deployment
 
 Resources:
   # ------------------------------------------------------------------ storage
@@ -44,7 +46,7 @@ Resources:
         Rules: [{ObjectOwnership: BucketOwnerEnforced}]
       CorsConfiguration:
         CorsRules:
-          - AllowedOrigins: [!Sub "https://${WebDistribution.DomainName}", !Ref DevOrigin]
+          - AllowedOrigins: !Split [",", !Sub "https://${WebDistribution.DomainName},${ExtraOrigins}"]
             AllowedMethods: [PUT, GET, HEAD]
             AllowedHeaders: ["*"]
             ExposedHeaders: [ETag, Content-Length, Content-Type]
@@ -155,7 +157,7 @@ Resources:
       Name: bloxiscan-api
       ProtocolType: HTTP
       CorsConfiguration:
-        AllowOrigins: [!Sub "https://${WebDistribution.DomainName}", !Ref DevOrigin]
+        AllowOrigins: !Split [",", !Sub "https://${WebDistribution.DomainName},${ExtraOrigins}"]
         AllowMethods: [GET, POST]
         AllowHeaders: [content-type]
         MaxAge: 3600

@@ -61,6 +61,8 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Open3D's system libraries
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libegl1 libgl1 libgomp1
       - run: pip install -r requirements.txt onnxruntime
       - run: python -m pytest -q
 

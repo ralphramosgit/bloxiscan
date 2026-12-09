@@ -26,7 +26,15 @@ browser ──POST /scans──▶ API Gateway (HTTP API) ─▶ Lambda backend/
 | IAM user, deploy role, permissions | `infra/bootstrap.yaml` (stack `bloxiscan-bootstrap`, deployed once as an admin) |
 | CI/CD | `.github/workflows/deploy.yml` |
 
-Live: site https://d1tldna6zvzy9k.cloudfront.net, API https://6uixrsw2z7.execute-api.us-west-2.amazonaws.com (us-west-2).
+Live (us-west-2):
+
+- Site on Vercel: https://bloxiscan.vercel.app (project `ralph-ramos-projects/bloxiscan`, root directory `web`,
+  `NEXT_PUBLIC_API_URL` set for production). Vercel builds it from GitHub on every push to `main`.
+- The same site on CloudFront: https://d1tldna6zvzy9k.cloudfront.net (published by the workflow below)
+- API: https://6uixrsw2z7.execute-api.us-west-2.amazonaws.com
+
+Only the sites in the stack parameter `ExtraOrigins` (plus the CloudFront one) may call the API and
+upload to S3. To serve the site from another domain, add it there and run `infra/deploy.sh`.
 
 ## Deploying
 
