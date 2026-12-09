@@ -24,6 +24,8 @@ WORKDIR /app
 COPY bloxiscan/ bloxiscan/
 COPY scripts/ scripts/
 COPY backend/worker/ backend/worker/
+# Fail here, not at scan time, if ONNX Runtime's CUDA provider can't load (it would mask on the CPU)
+RUN python backend/worker/check_gpu_libs.py
 
 ENV MASK_MODEL=/app/models/isnet-general-use.onnx COLMAP_GPU=1
 ENTRYPOINT ["/opt/nvidia/nvidia_entrypoint.sh"]

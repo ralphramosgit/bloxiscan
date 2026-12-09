@@ -9,5 +9,5 @@ trimesh>=4.0
 xatlas>=0.0.9
 pillow>=10
 boto3>=1.35
-onnxruntime-gpu>=1.21
+onnxruntime-gpu>=1.21,<1.27  # 1.27+ is built for CUDA 13; the base image has CUDA 12.9
 nvidia-cudnn-cu12>=9,<10
