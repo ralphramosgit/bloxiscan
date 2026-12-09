@@ -9,6 +9,12 @@ Parameters:
     Type: String
     Default: ralphramosgit/bloxiscan
     Description: owner/name of the repo whose main branch may deploy
+  GitHubRepoIds:
+    Type: String
+    Default: ralphramosgit@134979001/bloxiscan@1473751278
+    Description: >-
+      The same repo as GitHub's immutable OIDC subject names it, owner@id/name@id
+      (gh api repos/OWNER/REPO/actions/oidc/customization/sub shows it)
   AppStack:
     Type: String
     Default: bloxiscan-backend
@@ -256,7 +262,9 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:ref:refs/heads/main
+                token.actions.githubusercontent.com:sub:
+                  - !Sub repo:${GitHubRepoIds}:ref:refs/heads/main
+                  - !Sub repo:${GitHubRepo}:ref:refs/heads/main
       Tags: [{Key: app, Value: bloxiscan}]
 
   # Lambda code zips for `aws cloudformation package`; old ones expire.

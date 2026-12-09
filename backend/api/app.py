@@ -208,7 +208,13 @@ def reconcile(item):
         if fresh["status"] in TERMINAL:
             return fresh
         reason = bj.get("statusReason") or ""
-        if "timeout" in reason.lower() or "duration" in reason.lower():
+        container = ((bj.get("attempts") or [{}])[-1].get("container") or {}).get("reason", "")
+        if "CannotPull" in container:
+            msg = ("The GPU machine couldn't load the scanner (its image isn't published yet). "
+                   "Try again in a few minutes.")
+        elif "failed to start" in reason.lower():
+            msg = f"The GPU machine couldn't start the scanner ({container or reason}). Upload the video again."
+        elif "timeout" in reason.lower() or "duration" in reason.lower():
             msg = "The scan took longer than an hour and was stopped. Try a shorter video."
         elif "Host EC2" in reason or "terminated" in reason.lower():
             msg = "The GPU machine went away mid-scan. Upload the video again."
