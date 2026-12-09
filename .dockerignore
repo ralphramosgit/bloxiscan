@@ -1,0 +1,15 @@
+# The worker image only needs bloxiscan/, scripts/ and backend/worker/
+.git
+.venv
+.pytest_cache
+**/__pycache__
+data
+work
+out
+results
+notes
+web
+infra
+tests
+*.mov
+*.mp4

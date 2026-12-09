@@ -1,0 +1,110 @@
+# Bloxiscan backend (AWS)
+
+The site uploads a phone video straight to S3, a small API queues the scan, and a GPU
+machine runs the pipeline and writes the GLB back to S3. The GPU machine exists only while
+a scan runs, so an idle backend costs nothing but a few cents of storage.
+
+```text
+browser ──POST /scans──▶ API Gateway (HTTP API) ─▶ Lambda backend/api/app.py ─▶ DynamoDB bloxiscan-scans
+   │  ◀── presigned PUT URL                                    │
+   └──PUT video──▶ S3 bloxiscan-data-<acct>/uploads/<id>/       │ POST /scans/<id>/start
+                                                                ▼
+                    AWS Batch queue bloxiscan-scans ─▶ g4dn.xlarge (or g5.xlarge), 0 when idle
+                    image public.ecr.aws/n1b1q8v9/bloxiscan-worker (backend/Dockerfile)
+                    backend/worker/run_scan.py: frames → COLMAP (CUDA) → masks → make_mesh.py
+                                                                │
+   GET /scans/<id> every 2 s ◀── stages in DynamoDB ◀───────────┤
+   glbUrl (presigned GET) ◀────── S3 results/<id>/<name>.glb ◀──┘
+```
+
+| Piece | Where |
+|---|---|
+| API (the contract in `web/README.md`) | `backend/api/app.py` |
+| GPU job | `backend/worker/run_scan.py`, image from `backend/Dockerfile` |
+| Masks on Linux | `scripts/make_masks.py`: IS-Net via ONNX Runtime, in place of `make_masks.swift`. On the plush toy and the conditioner bottle its masks match Apple Vision's at 97.5% IoU. |
+| AWS resources | `infra/backend.yaml` (stack `bloxiscan-backend`) |
+| IAM user, deploy role, permissions | `infra/bootstrap.yaml` (stack `bloxiscan-bootstrap`, deployed once as an admin) |
+| CI/CD | `.github/workflows/deploy.yml` |
+
+Live: site https://d1tldna6zvzy9k.cloudfront.net, API https://6uixrsw2z7.execute-api.us-west-2.amazonaws.com (us-west-2).
+
+## Deploying
+
+Pushing to `main` deploys. The workflow tests the pipeline, builds and pushes the worker image when
+pipeline code changed, updates the stack, then builds the site with `NEXT_PUBLIC_API_URL` set and
+publishes it. GitHub signs in to AWS as the role `bloxiscan-github-deploy` through OIDC (repo
+secret `AWS_DEPLOY_ROLE_ARN`), so no AWS keys are stored in GitHub. To rerun it by hand: Actions →
+Deploy → Run workflow.
+
+From the Mac, as the IAM user `bloxiscan-backend` (CLI profile `bloxiscan`):
+
+```bash
+AWS_PROFILE=bloxiscan infra/deploy.sh            # stack only, same worker image
+AWS_PROFILE=bloxiscan infra/deploy.sh public.ecr.aws/n1b1q8v9/bloxiscan-worker:<git sha>
+```
+
+That user and the GitHub role share one policy, `bloxiscan-deploy`. It reaches only
+`bloxiscan-*` resources, and every role it creates must carry the boundary
+`bloxiscan-role-boundary`, so neither can make itself an admin.
+
+## What it costs
+
+| Service | Cost |
+|---|---|
+| GPU (Batch, on-demand g4dn.xlarge ≈ $0.53/h) | ≈ $0.10–0.15 per scan (5 min to start the machine, ≈ 8 min to scan). $0 while idle. |
+| Lambda, API Gateway, DynamoDB (on-demand), CloudFront | Free tier at this volume |
+| S3 | Cents: videos are deleted after the scan (and after 2 days at most), GLBs after 30 days |
+| Worker image | $0: ECR Public stores up to 50 GB free, and pulls into AWS are free |
+| Logs | 14-day retention, well inside the free 5 GB |
+
+There is no NAT gateway, no load balancer, no always-on instance and no Secrets Manager secret,
+which are the usual sources of a monthly bill. Guards against a public URL running up the GPU:
+
+- **`MaxScansPerDay`** (default 10) refuses further scans for the rest of the UTC day.
+- **The Batch compute environment** (`MaxvCpus: 4`) runs one GPU machine at a time.
+- **Each job** stops after an hour.
+- **API Gateway throttling** is set to 10 requests/s.
+- **The account's $65 monthly budget alarm** catches anything else.
+
+## Running things
+
+```bash
+export AWS_PROFILE=bloxiscan AWS_REGION=us-west-2
+aws dynamodb get-item --table-name bloxiscan-scans --key '{"jobId":{"S":"<id>"}}'   # a job's record
+aws batch list-jobs --job-queue bloxiscan-scans --job-status RUNNING
+aws logs tail /bloxiscan/worker --follow                                           # the GPU job's output
+aws logs tail /aws/lambda/bloxiscan-api --follow
+```
+
+Run the worker on the Mac with no AWS (COLMAP on the CPU), exactly as the GPU box does:
+
+```bash
+COLMAP_GPU=0 MASK_MODEL=~/models/isnet-general-use.onnx python backend/worker/run_scan.py \
+  --local data/plush_toy.mov --workdir /tmp/scan \
+  --options '{"name":"plush_toy","scale":{"mode":"height","heightM":0.12},"triangleBudget":20000,"textureSize":1024}'
+```
+
+The model is at https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx.
+
+## Upload to Roblox (optional)
+
+The **Upload to Roblox** button needs a Roblox Open Cloud API key with the Assets API
+(read and write) and the user ID that should own the models. Both are kept in SSM Parameter
+Store, which is free (Secrets Manager would cost $0.40 a month):
+
+```bash
+aws ssm put-parameter --name /bloxiscan/roblox/api-key --type SecureString --value '<key>'
+aws ssm put-parameter --name /bloxiscan/roblox/creator-id --type String --value '<roblox user id>'
+```
+
+Until they exist, the button says the upload isn't set up and the GLB download still works.
+
+## Tearing it down
+
+```bash
+aws s3 rm s3://bloxiscan-data-<acct> --recursive && aws s3 rm s3://bloxiscan-web-<acct> --recursive
+aws cloudformation delete-stack --stack-name bloxiscan-backend
+aws ecr-public delete-repository --repository-name bloxiscan-worker --region us-east-1 --force
+# then, as an admin: empty bloxiscan-artifacts-<acct>, delete the bloxiscan-backend user's
+# access key, and delete the stack bloxiscan-bootstrap
+```

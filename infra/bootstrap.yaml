@@ -1,0 +1,289 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Bloxiscan one-time setup, deployed once by an account admin: the bloxiscan-backend
+  IAM user, the GitHub Actions deploy role, the deploy permissions they share, the
+  boundary every app role must carry, and the bucket for Lambda code.
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    Default: ralphramosgit/bloxiscan
+    Description: owner/name of the repo whose main branch may deploy
+  AppStack:
+    Type: String
+    Default: bloxiscan-backend
+    Description: the app stack's name (infra/backend.yaml)
+
+Resources:
+  # Every role the app stack creates (Lambda, Batch instance, Batch job) must carry
+  # this boundary, so the deploy identity cannot mint itself an admin role.
+  RoleBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: bloxiscan-role-boundary
+      Description: The most any bloxiscan-svc-* role may ever do
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AppData
+            Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket]
+            Resource: ["arn:aws:s3:::bloxiscan-*", "arn:aws:s3:::bloxiscan-*/*"]
+          - Sid: AppTable
+            Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
+            Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/bloxiscan-*
+          - Sid: Jobs
+            Effect: Allow
+            Action: [batch:SubmitJob, batch:DescribeJobs, batch:TerminateJob, batch:ListJobs, batch:TagResource]
+            Resource: "*"
+          - Sid: Settings
+            Effect: Allow
+            Action: [ssm:GetParameter, ssm:GetParameters]
+            Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/bloxiscan/*
+          - Sid: SettingsKey
+            Effect: Allow
+            Action: kms:Decrypt
+            Resource: "*"
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub ssm.${AWS::Region}.amazonaws.com
+          - Sid: EcsAgentAndLogs
+            Effect: Allow
+            Action:
+              - ecs:*
+              - ecr:GetAuthorizationToken
+              - ecr:BatchCheckLayerAvailability
+              - ecr:GetDownloadUrlForLayer
+              - ecr:BatchGetImage
+              - ec2:DescribeTags
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+              - logs:DescribeLogStreams
+            Resource: "*"
+
+  DeployPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: bloxiscan-deploy
+      Description: Deploy and run the bloxiscan backend, and nothing else in the account
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AppStack
+            Effect: Allow
+            Action: cloudformation:*
+            Resource:
+              - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStack}/*
+              - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/*/*
+          - Sid: CloudFormationRead
+            Effect: Allow
+            Action: [cloudformation:ValidateTemplate, cloudformation:GetTemplateSummary, cloudformation:ListStacks, cloudformation:DescribeStacks]
+            Resource: "*"
+          - Sid: Buckets
+            Effect: Allow
+            Action: s3:*
+            Resource: ["arn:aws:s3:::bloxiscan-*", "arn:aws:s3:::bloxiscan-*/*"]
+          - Sid: Table
+            Effect: Allow
+            Action: dynamodb:*
+            Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/bloxiscan-*
+          - Sid: Functions
+            Effect: Allow
+            Action: lambda:*
+            Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:bloxiscan-*
+          - Sid: HttpApi
+            Effect: Allow
+            Action: apigateway:*
+            Resource:
+              - !Sub arn:aws:apigateway:${AWS::Region}::/apis
+              - !Sub arn:aws:apigateway:${AWS::Region}::/apis/*
+              - !Sub arn:aws:apigateway:${AWS::Region}::/tags/*
+          - Sid: Batch
+            Effect: Allow
+            Action: batch:*
+            Resource: "*"
+          - Sid: Logs
+            Effect: Allow
+            Action: logs:*
+            Resource:
+              - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/bloxiscan/*
+              - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/bloxiscan-*
+          - Sid: LogsRead
+            Effect: Allow
+            Action: [logs:DescribeLogGroups]
+            Resource: "*"
+          - Sid: Network
+            Effect: Allow
+            Action:
+              - ec2:Describe*
+              - ec2:Get*
+              - ec2:CreateSecurityGroup
+              - ec2:AuthorizeSecurityGroupEgress
+              - ec2:AuthorizeSecurityGroupIngress
+              - ec2:RevokeSecurityGroupEgress
+              - ec2:RevokeSecurityGroupIngress
+              - ec2:CreateLaunchTemplate
+              - ec2:CreateLaunchTemplateVersion
+              - ec2:ModifyLaunchTemplate
+              - ec2:CreateTags
+            Resource: "*"
+          - Sid: NetworkDeleteOwn
+            Effect: Allow
+            Action: [ec2:DeleteSecurityGroup, ec2:DeleteLaunchTemplate, ec2:DeleteLaunchTemplateVersions, ec2:DeleteTags]
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:ResourceTag/aws:cloudformation:stack-name: !Ref AppStack
+          - Sid: AppRolesCreate
+            Effect: Allow
+            Action: [iam:CreateRole, iam:PutRolePolicy, iam:DeleteRolePolicy, iam:AttachRolePolicy, iam:DetachRolePolicy, iam:PutRolePermissionsBoundary]
+            Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/bloxiscan-svc-*
+            Condition:
+              StringEquals:
+                iam:PermissionsBoundary: !Ref RoleBoundary
+          - Sid: AppRolesManage
+            Effect: Allow
+            Action:
+              - iam:GetRole
+              - iam:DeleteRole
+              - iam:TagRole
+              - iam:UntagRole
+              - iam:UpdateRole
+              - iam:UpdateRoleDescription
+              - iam:UpdateAssumeRolePolicy
+              - iam:GetRolePolicy
+              - iam:ListRolePolicies
+              - iam:ListAttachedRolePolicies
+              - iam:ListRoleTags
+              - iam:ListInstanceProfilesForRole
+              - iam:PassRole
+            Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/bloxiscan-svc-*
+          - Sid: InstanceProfiles
+            Effect: Allow
+            Action:
+              - iam:CreateInstanceProfile
+              - iam:DeleteInstanceProfile
+              - iam:GetInstanceProfile
+              - iam:AddRoleToInstanceProfile
+              - iam:RemoveRoleFromInstanceProfile
+              - iam:TagInstanceProfile
+              - iam:UntagInstanceProfile
+            Resource: !Sub arn:aws:iam::${AWS::AccountId}:instance-profile/bloxiscan-svc-*
+          - Sid: ServiceLinkedRoles
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: "*"
+            Condition:
+              StringEquals:
+                iam:AWSServiceName: [batch.amazonaws.com, ecs.amazonaws.com]
+          - Sid: NoBoundaryRemoval
+            Effect: Deny
+            Action: iam:DeleteRolePermissionsBoundary
+            Resource: "*"
+          - Sid: Settings
+            Effect: Allow
+            Action: [ssm:PutParameter, ssm:GetParameter, ssm:GetParameters, ssm:DeleteParameter, ssm:AddTagsToResource, ssm:ListTagsForResource]
+            Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/bloxiscan/*
+          - Sid: SettingsList
+            Effect: Allow
+            Action: ssm:DescribeParameters
+            Resource: "*"
+          - Sid: Site
+            Effect: Allow
+            Action:
+              - cloudfront:CreateDistribution
+              - cloudfront:CreateDistributionWithTags
+              - cloudfront:Get*
+              - cloudfront:List*
+              - cloudfront:Describe*
+              - cloudfront:TagResource
+              - cloudfront:UntagResource
+              - cloudfront:CreateOriginAccessControl
+              - cloudfront:UpdateOriginAccessControl
+              - cloudfront:DeleteOriginAccessControl
+              - cloudfront:CreateFunction
+              - cloudfront:UpdateFunction
+              - cloudfront:PublishFunction
+              - cloudfront:DeleteFunction
+              - cloudfront:TestFunction
+            Resource: "*"
+          - Sid: SiteChangeOwn
+            Effect: Allow
+            Action: [cloudfront:UpdateDistribution, cloudfront:DeleteDistribution, cloudfront:CreateInvalidation]
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:ResourceTag/app: bloxiscan
+          - Sid: WorkerImage
+            Effect: Allow
+            Action: ecr-public:*
+            Resource: !Sub arn:aws:ecr-public::${AWS::AccountId}:repository/bloxiscan-*
+          - Sid: WorkerImageLogin
+            Effect: Allow
+            Action: [ecr-public:GetAuthorizationToken, ecr-public:DescribeRegistries, ecr-public:GetRegistryCatalogData, sts:GetServiceBearerToken]
+            Resource: "*"
+          - Sid: Quotas
+            Effect: Allow
+            Action: [servicequotas:GetServiceQuota, servicequotas:ListServiceQuotas]
+            Resource: "*"
+
+  # The user asked for by name; its access key is for the CLI on the Mac.
+  BackendUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: bloxiscan-backend
+      ManagedPolicyArns: [!Ref DeployPolicy]
+      Tags: [{Key: app, Value: bloxiscan}]
+
+  # GitHub Actions signs in with a short-lived OIDC token: no AWS keys in GitHub.
+  # Uses the account's existing token.actions.githubusercontent.com provider.
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: bloxiscan-github-deploy
+      Description: Assumed by GitHub Actions on pushes to main
+      MaxSessionDuration: 3600
+      ManagedPolicyArns: [!Ref DeployPolicy]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:ref:refs/heads/main
+      Tags: [{Key: app, Value: bloxiscan}]
+
+  # Lambda code zips for `aws cloudformation package`; old ones expire.
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub bloxiscan-artifacts-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-builds
+            Status: Enabled
+            ExpirationInDays: 14
+      Tags: [{Key: app, Value: bloxiscan}]
+
+Outputs:
+  UserName:
+    Value: !Ref BackendUser
+  GitHubDeployRoleArn:
+    Value: !GetAtt GitHubDeployRole.Arn
+  ArtifactsBucket:
+    Value: !Ref ArtifactsBucket
+  RoleBoundaryArn:
+    Value: !Ref RoleBoundary

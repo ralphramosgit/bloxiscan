@@ -1,0 +1,117 @@
+"""Object masks on any OS: the Linux stand-in for scripts/make_masks.swift.
+
+    python scripts/make_masks.py work/obj/dense/0/images work/obj/masks \
+        --model models/isnet-general-use.onnx
+
+Apple's Vision framework (make_masks.swift) only runs on a Mac, and the AWS
+backend runs Linux. This script makes the same files, <frame>.png with the
+object white and everything else black, from a salient-object network run with
+ONNX Runtime: IS-Net (DIS, general use) or U^2-Net, the models rembg ships.
+
+Per frame:
+  1. lib   the network predicts how likely each pixel belongs to the main subject
+  2. ours  min-max normalise, resize back, threshold at --threshold
+  3. ours  drop specks under --min-area of the frame (the object is never that small)
+"""
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+# (input size, mean, std) for each network, as rembg feeds them
+PRESETS = {
+    "isnet": (1024, (0.5, 0.5, 0.5), (1.0, 1.0, 1.0)),
+    "u2net": (320, (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+}
+
+
+def preset_for(model_path):
+    name = Path(model_path).name.lower()
+    return PRESETS["isnet" if "isnet" in name else "u2net"]
+
+
+class SubjectMasker:
+    def __init__(self, model_path, threads=0):
+        if hasattr(ort, "preload_dlls") and "CUDAExecutionProvider" in ort.get_available_providers():
+            try:
+                ort.preload_dlls()        # CUDA/cuDNN from the nvidia-* pip packages
+            except Exception:             # noqa: BLE001 - the CPU still works
+                pass
+        opts = ort.SessionOptions()
+        if threads:
+            opts.intra_op_num_threads = threads
+        providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider")
+                     if p in ort.get_available_providers()]
+        self.sess = ort.InferenceSession(str(model_path), opts, providers=providers)
+        self.input = self.sess.get_inputs()[0].name
+        self.size, self.mean, self.std = preset_for(model_path)
+        self.provider = self.sess.get_providers()[0]
+
+    def probability(self, rgb):
+        """(H, W) float in 0..1: how likely each pixel is the subject."""
+        h, w = rgb.shape[:2]
+        x = cv2.resize(rgb, (self.size, self.size), interpolation=cv2.INTER_AREA).astype(np.float32)
+        x /= max(float(x.max()), 1e-6)
+        x = (x - np.array(self.mean, np.float32)) / np.array(self.std, np.float32)
+        pred = self.sess.run(None, {self.input: x.transpose(2, 0, 1)[None]})[0][0, 0]
+        lo, hi = float(pred.min()), float(pred.max())
+        pred = (pred - lo) / max(hi - lo, 1e-6)
+        return cv2.resize(pred, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def clean(prob, threshold, min_area):
+    """Binary mask without specks; also the number of sizeable separate pieces."""
+    m = (prob >= threshold).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    area = stats[1:, cv2.CC_STAT_AREA]
+    keep = np.flatnonzero(area >= min_area * m.size) + 1
+    out = np.isin(lab, keep)
+    big = int(np.sum(area >= 0.02 * m.size))
+    return out, big
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("images", help="frames, normally the undistorted dense/0/images")
+    ap.add_argument("out", help="mask folder: <frame>.png, white = object")
+    ap.add_argument("--model", required=True, help="isnet-general-use.onnx or u2net.onnx")
+    ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument("--min-area", type=float, default=0.002,
+                    help="drop pieces smaller than this fraction of the frame")
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads (0 = all)")
+    a = ap.parse_args()
+
+    frames = sorted(p for p in Path(a.images).iterdir()
+                    if p.suffix.lower() in (".jpg", ".jpeg", ".png"))
+    if not frames:
+        sys.exit(f"No frames in {a.images}")
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    masker = SubjectMasker(a.model, a.threads)
+    print(f"{len(frames)} frames, {Path(a.model).name} on {masker.provider}", flush=True)
+
+    empty = several = 0
+    t0 = time.time()
+    for i, path in enumerate(frames, 1):
+        bgr = cv2.imread(str(path))
+        mask, pieces = clean(masker.probability(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)),
+                             a.threshold, a.min_area)
+        if not mask.any():
+            empty += 1
+            print(f"  no subject found in {path.name}, skipped", flush=True)
+            continue
+        several += pieces > 1
+        cv2.imwrite(str(out / (path.stem + ".png")), mask.astype(np.uint8) * 255)
+        if i % 10 == 0:
+            print(f"  {i}/{len(frames)}", flush=True)
+    written = len(frames) - empty
+    print(f"Wrote {written} masks to {out} ({empty} frames without a subject, "
+          f"{several} with more than one) in {time.time() - t0:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,456 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Bloxiscan backend and site. The browser uploads a video straight to S3, the API
+  (API Gateway + Lambda) queues an AWS Batch job on a GPU instance that exists only
+  while a scan runs, and the worker writes the GLB back to S3 and its progress to
+  DynamoDB. The static site is served from S3 through CloudFront.
+  Deploy: .github/workflows/deploy.yml (or the commands in backend/README.md).
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: worker image, public.ecr.aws/<alias>/bloxiscan-worker:<tag>
+  VpcId:
+    Type: String
+    Description: the default VPC (public subnets, so no NAT gateway is needed)
+  SubnetIds:
+    Type: CommaDelimitedList
+    Description: public subnets in zones that offer every GPU type (infra/deploy.sh finds them)
+  GpuInstanceTypes:
+    Type: CommaDelimitedList
+    Default: g4dn.xlarge,g5.xlarge
+    Description: Batch picks the cheapest that fits; g4dn.xlarge (T4) is about half the price of g5.xlarge
+  MaxScansPerDay:
+    Type: Number
+    Default: 10
+    Description: GPU jobs allowed per UTC day, the cap on what a public URL can cost
+  DevOrigin:
+    Type: String
+    Default: http://localhost:3000
+    Description: extra CORS origin for `npm run dev`
+
+Resources:
+  # ------------------------------------------------------------------ storage
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub bloxiscan-data-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: [!Sub "https://${WebDistribution.DomainName}", !Ref DevOrigin]
+            AllowedMethods: [PUT, GET, HEAD]
+            AllowedHeaders: ["*"]
+            ExposedHeaders: [ETag, Content-Length, Content-Type]
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: videos
+            Status: Enabled
+            Prefix: uploads/
+            ExpirationInDays: 2
+          - Id: results
+            Status: Enabled
+            Prefix: results/
+            ExpirationInDays: 30
+          - Id: unfinished-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+
+  ScansTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: bloxiscan-scans
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: jobId, AttributeType: S}]
+      KeySchema: [{AttributeName: jobId, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: expiresAt, Enabled: true}
+
+  WorkerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /bloxiscan/worker
+      RetentionInDays: 14
+
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/bloxiscan-api
+      RetentionInDays: 14
+
+  # ---------------------------------------------------------------------- API
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: bloxiscan-svc-api
+      PermissionsBoundary: !Sub arn:aws:iam::${AWS::AccountId}:policy/bloxiscan-role-boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: api
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${ApiLogs.Arn}"
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource: !GetAtt ScansTable.Arn
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:DeleteObject]
+                Resource: !Sub "${DataBucket.Arn}/uploads/*"
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${DataBucket.Arn}/results/*"
+              - Effect: Allow
+                Action: [batch:SubmitJob, batch:TagResource]
+                Resource:
+                  - !Ref JobQueue
+                  - !Sub arn:aws:batch:${AWS::Region}:${AWS::AccountId}:job-definition/bloxiscan-scan*
+                  - !Sub arn:aws:batch:${AWS::Region}:${AWS::AccountId}:job/*
+              - Effect: Allow
+                Action: [batch:DescribeJobs, batch:TerminateJob]
+                Resource: "*"
+              - Effect: Allow
+                Action: ssm:GetParameters
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/bloxiscan/roblox/*
+
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ApiLogs
+    Properties:
+      FunctionName: bloxiscan-api
+      Description: Bloxiscan scan API (backend/api/app.py)
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: app.handler
+      Code: ../backend/api
+      MemorySize: 256
+      Timeout: 29
+      Role: !GetAtt ApiRole.Arn
+      Environment:
+        Variables:
+          TABLE: !Ref ScansTable
+          BUCKET: !Ref DataBucket
+          JOB_QUEUE: !Ref JobQueue
+          JOB_DEFINITION: !Ref JobDefinition
+          MAX_SCANS_PER_DAY: !Ref MaxScansPerDay
+          MAX_UPLOAD_MB: "1024"
+          ROBLOX_PARAM_PREFIX: /bloxiscan/roblox
+
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: bloxiscan-api
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: [!Sub "https://${WebDistribution.DomainName}", !Ref DevOrigin]
+        AllowMethods: [GET, POST]
+        AllowHeaders: [content-type]
+        MaxAge: 3600
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ApiFunction.Arn
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 29000
+
+  RouteCreate:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /scans
+      Target: !Sub integrations/${ApiIntegration}
+  RouteStart:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /scans/{id}/start
+      Target: !Sub integrations/${ApiIntegration}
+  RouteGet:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /scans/{id}
+      Target: !Sub integrations/${ApiIntegration}
+  RouteCancel:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /scans/{id}/cancel
+      Target: !Sub integrations/${ApiIntegration}
+  RouteRoblox:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /scans/{id}/roblox
+      Target: !Sub integrations/${ApiIntegration}
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*
+
+  # -------------------------------------------------------------- GPU worker
+  BatchSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Bloxiscan GPU workers (outbound only)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - {IpProtocol: "-1", CidrIp: 0.0.0.0/0}
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: bloxiscan-svc-batch-instance
+      PermissionsBoundary: !Sub arn:aws:iam::${AWS::AccountId}:policy/bloxiscan-role-boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: bloxiscan-svc-batch-instance
+      Roles: [!Ref InstanceRole]
+
+  JobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: bloxiscan-svc-batch-job
+      PermissionsBoundary: !Sub arn:aws:iam::${AWS::AccountId}:policy/bloxiscan-role-boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: worker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:DeleteObject]
+                Resource: !Sub "${DataBucket.Arn}/uploads/*"
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${DataBucket.Arn}/results/*"
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: !GetAtt ScansTable.Arn
+
+  # Room for the ~11 GB worker image and the frames; billed only while the instance runs
+  GpuLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: bloxiscan-gpu
+      LaunchTemplateData:
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 60, VolumeType: gp3, DeleteOnTermination: true, Encrypted: true}
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 2}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: app, Value: bloxiscan}, {Key: Name, Value: bloxiscan-gpu-worker}]
+          - ResourceType: volume
+            Tags: [{Key: app, Value: bloxiscan}]
+
+  # Scales to zero: no instance (and no cost) unless a scan is queued or running.
+  # MaxvCpus 4 = one g4dn.xlarge or g5.xlarge at a time, whatever is submitted.
+  GpuComputeEnvironment:
+    Type: AWS::Batch::ComputeEnvironment
+    Properties:
+      Type: MANAGED
+      State: ENABLED
+      ComputeResources:
+        Type: EC2
+        AllocationStrategy: BEST_FIT_PROGRESSIVE
+        MinvCpus: 0
+        DesiredvCpus: 0
+        MaxvCpus: 4
+        InstanceTypes: !Ref GpuInstanceTypes
+        Subnets: !Ref SubnetIds
+        SecurityGroupIds: [!Ref BatchSecurityGroup]
+        InstanceRole: !GetAtt InstanceProfile.Arn
+        LaunchTemplate:
+          LaunchTemplateId: !Ref GpuLaunchTemplate
+          Version: !GetAtt GpuLaunchTemplate.LatestVersionNumber
+        Ec2Configuration:
+          - ImageType: ECS_AL2023_NVIDIA
+        Tags: {app: bloxiscan}
+      Tags: {app: bloxiscan}
+
+  JobQueue:
+    Type: AWS::Batch::JobQueue
+    Properties:
+      JobQueueName: bloxiscan-scans
+      Priority: 1
+      State: ENABLED
+      ComputeEnvironmentOrder:
+        - Order: 1
+          ComputeEnvironment: !Ref GpuComputeEnvironment
+
+  JobDefinition:
+    Type: AWS::Batch::JobDefinition
+    Properties:
+      JobDefinitionName: bloxiscan-scan
+      Type: container
+      PlatformCapabilities: [EC2]
+      PropagateTags: true
+      Timeout: {AttemptDurationSeconds: 3600}
+      RetryStrategy:
+        Attempts: 2
+        EvaluateOnExit:
+          - {OnStatusReason: "Host EC2*", Action: RETRY}
+          - {OnReason: "*", Action: EXIT}
+      ContainerProperties:
+        Image: !Ref ImageUri
+        JobRoleArn: !GetAtt JobRole.Arn
+        Command: [python, /app/backend/worker/run_scan.py, --workdir, /tmp/scan]
+        ResourceRequirements:
+          - {Type: VCPU, Value: "4"}
+          - {Type: MEMORY, Value: "14336"}
+          - {Type: GPU, Value: "1"}
+        Environment:
+          - {Name: TABLE, Value: !Ref ScansTable}
+          - {Name: BUCKET, Value: !Ref DataBucket}
+          - {Name: AWS_DEFAULT_REGION, Value: !Ref AWS::Region}
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Ref WorkerLogs
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: scan
+
+  # --------------------------------------------------------------------- site
+  WebBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub bloxiscan-web-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+
+  WebOriginAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: bloxiscan-web
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Next's static export writes how-it-works/index.html; serve it at /how-it-works/
+  IndexRewrite:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: bloxiscan-index-rewrite
+      AutoPublish: true
+      FunctionConfig: {Comment: "/path/ -> /path/index.html", Runtime: cloudfront-js-2.0}
+      FunctionCode: |
+        function handler(event) {
+          var r = event.request;
+          if (r.uri.endsWith('/')) {
+            r.uri += 'index.html';
+          } else if (r.uri.split('/').pop().indexOf('.') === -1) {
+            r.uri += '/index.html';
+          }
+          return r;
+        }
+
+  WebDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Bloxiscan site
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: web
+            DomainName: !GetAtt WebBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt WebOriginAccess.Id
+            S3OriginConfig: {OriginAccessIdentity: ""}
+        DefaultCacheBehavior:
+          TargetOriginId: web
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # Managed-CachingOptimized
+          Compress: true
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt IndexRewrite.FunctionMetadata.FunctionARN
+        CustomErrorResponses:
+          - {ErrorCode: 403, ResponseCode: 404, ResponsePagePath: /404.html, ErrorCachingMinTTL: 60}
+          - {ErrorCode: 404, ResponseCode: 404, ResponsePagePath: /404.html, ErrorCachingMinTTL: 60}
+      Tags: [{Key: app, Value: bloxiscan}]
+
+  WebBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub "${WebBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${WebDistribution}
+
+Outputs:
+  ApiUrl:
+    Description: NEXT_PUBLIC_API_URL for the site
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  SiteUrl:
+    Value: !Sub https://${WebDistribution.DomainName}
+  WebBucket:
+    Value: !Ref WebBucket
+  DistributionId:
+    Value: !Ref WebDistribution
+  DataBucket:
+    Value: !Ref DataBucket
+  JobQueue:
+    Value: !Ref JobQueue
+  ScansTable:
+    Value: !Ref ScansTable

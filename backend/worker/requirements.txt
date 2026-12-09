@@ -1,0 +1,13 @@
+# The worker image's Python packages (backend/Dockerfile). The pipeline's own
+# list is ../../requirements.txt; this drops the test and plotting tools and adds
+# AWS, ONNX Runtime with CUDA, and cuDNN for the mask network.
+numpy>=1.26
+scipy>=1.11
+opencv-python-headless>=4.8
+open3d>=0.18
+trimesh>=4.0
+xatlas>=0.0.9
+pillow>=10
+boto3>=1.35
+onnxruntime-gpu>=1.21
+nvidia-cudnn-cu12>=9,<10

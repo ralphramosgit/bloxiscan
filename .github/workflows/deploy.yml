@@ -1,0 +1,157 @@
+# Push to main -> test -> build the GPU worker image -> deploy the AWS stack -> publish the site.
+# Each part runs only when its files changed. AWS access is an OIDC role
+# (secret AWS_DEPLOY_ROLE_ARN, from infra/bootstrap.yaml): no AWS keys live in GitHub.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      rebuild_worker:
+        description: Also rebuild the GPU worker image
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-west-2
+  STACK: bloxiscan-backend
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      worker: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_worker && 'true' || steps.f.outputs.worker }}
+      backend: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.backend }}
+      web: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.web }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: f
+        with:
+          filters: |
+            worker:
+              - bloxiscan/**
+              - scripts/**
+              - tests/**
+              - requirements.txt
+              - backend/worker/**
+              - backend/Dockerfile
+            backend:
+              - backend/api/**
+              - infra/**
+            web:
+              - web/**
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.worker == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt onnxruntime
+      - run: python -m pytest -q
+
+  worker-image:
+    needs: [changes, test]
+    if: needs.changes.outputs.worker == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.repo.outputs.uri }}:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make room for the ~11 GB image
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1 # ECR Public lives there
+      - uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+      - id: repo
+        run: |
+          echo "uri=$(aws ecr-public describe-repositories --repository-names bloxiscan-worker \
+            --query 'repositories[0].repositoryUri' --output text)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.repo.outputs.uri }}:${{ github.sha }}
+            ${{ steps.repo.outputs.uri }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Keep only the 3 newest images
+        run: |
+          aws ecr-public describe-images --repository-name bloxiscan-worker \
+            --query 'sort_by(imageDetails, &imagePushedAt)[].imageDigest' --output text \
+            | tr '\t' '\n' | head -n -3 | while read -r d; do
+              [ -n "$d" ] && aws ecr-public batch-delete-image --repository-name bloxiscan-worker \
+                --image-ids imageDigest="$d" >/dev/null && echo "deleted $d"
+            done
+
+  deploy:
+    needs: [changes, worker-image]
+    if: >-
+      always() && !cancelled() && !failure() &&
+      (needs.changes.outputs.worker == 'true' || needs.changes.outputs.backend == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: infra/deploy.sh "${{ needs.worker-image.outputs.image }}"
+
+  web:
+    needs: [changes, deploy]
+    if: >-
+      always() && !cancelled() && !failure() &&
+      (needs.changes.outputs.web == 'true' || needs.deploy.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: stack
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name "$STACK" \
+            --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          { echo "api=$(out ApiUrl)"; echo "bucket=$(out WebBucket)"; echo "dist=$(out DistributionId)"; } >> "$GITHUB_OUTPUT"
+      - name: Build
+        working-directory: web
+        env:
+          NEXT_PUBLIC_API_URL: ${{ steps.stack.outputs.api }}
+        run: npm ci && npm run build
+      - name: Publish
+        working-directory: web
+        run: |
+          aws s3 sync out/_next/static "s3://${{ steps.stack.outputs.bucket }}/_next/static" \
+            --cache-control "public, max-age=31536000, immutable"
+          aws s3 sync out "s3://${{ steps.stack.outputs.bucket }}" --delete --exclude "_next/static/*" \
+            --cache-control "public, max-age=0, must-revalidate"
+          aws cloudfront create-invalidation --distribution-id "${{ steps.stack.outputs.dist }}" --paths "/*" >/dev/null
