@@ -1,0 +1,64 @@
+/* The model on a baseplate: a faint stud grid like Roblox Studio's, fading toward the edges */
+.stage {
+  position: relative;
+  /* the whole stage on the first screen beside the result panel */
+  height: clamp(420px, calc(100svh - 300px), 640px);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background:
+    radial-gradient(ellipse 70% 60% at 50% 62%, transparent 0%, var(--surface) 78%),
+    linear-gradient(var(--line) 1px, transparent 1px) 0 0 / 32px 32px,
+    linear-gradient(90deg, var(--line) 1px, transparent 1px) 0 0 / 32px 32px,
+    var(--surface);
+}
+
+.viewer {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  --poster-color: transparent;
+}
+.viewer:focus-visible { outline: 2px solid var(--action); outline-offset: -4px; }
+
+.loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: var(--s-3);
+  color: var(--muted);
+  font-size: var(--t-small);
+  text-align: center;
+  padding: var(--s-5);
+}
+.bar {
+  width: 160px;
+  height: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+.bar span {
+  display: block;
+  height: 100%;
+  background: var(--ink);
+  transform-origin: left;
+  transition: transform 200ms linear;
+}
+
+.controls {
+  position: absolute;
+  left: var(--s-4);
+  bottom: var(--s-4);
+  display: flex;
+  gap: var(--s-2);
+}
+
+/* in a row beside the example video: as tall as the row */
+.stage[data-fill] { height: auto; min-height: 280px; }
+
+@media (max-width: 639px) {
+  .stage, .stage[data-fill] { height: auto; min-height: 0; aspect-ratio: 1; }
+}

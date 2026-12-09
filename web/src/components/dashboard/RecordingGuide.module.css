@@ -1,0 +1,81 @@
+.guide {
+  padding: var(--s-6);
+  display: grid;
+  gap: var(--s-5);
+}
+
+/* four real frames from one orbit, side by side, 9:16 */
+.frames {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--s-2);
+}
+.frames li {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  aspect-ratio: 9 / 16;
+}
+.frames img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.orbit {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  width: 26px;
+  height: 26px;
+  padding: 3px;
+  border-radius: var(--r-sm);
+  background: rgb(11 11 12 / 0.72);
+  color: var(--ink);
+}
+
+.steps {
+  display: grid;
+  gap: var(--s-4);
+}
+.steps li {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: var(--s-3);
+  align-items: start;
+}
+.num {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  font-size: var(--t-label);
+  color: var(--ink);
+}
+.steps h3 {
+  font: 500 var(--t-body) / 1.4 var(--font-text);
+  letter-spacing: 0;
+  padding-top: 3px;
+}
+.steps p {
+  margin-top: 2px;
+  font-size: var(--t-body);
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+.steps a {
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+@media (min-width: 640px) and (max-width: 1023px) {
+  .guide { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: var(--s-6); align-items: start; }
+  .guide h2 { grid-column: 1 / -1; }
+  .frames { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 639px) {
+  .guide { padding: var(--s-5); }
+}

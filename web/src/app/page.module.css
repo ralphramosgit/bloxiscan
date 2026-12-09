@@ -1,0 +1,22 @@
+/* the h1 on the left seven columns, the lead from the split line, their feet level */
+.head {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--s-4) var(--gutter);
+  align-items: end;
+  padding-block: var(--s-7) var(--s-7);
+}
+.head h1 { grid-column: 1 / span 7; max-width: 14ch; }
+.lead {
+  grid-column: 8 / -1;
+  font-size: var(--t-lead);
+  line-height: 1.55;
+  color: var(--ink);
+  max-width: 44ch;
+}
+
+@media (max-width: 1023px) {
+  .head { grid-template-columns: minmax(0, 1fr); padding-block: var(--s-6) var(--s-6); }
+  .head h1, .lead { grid-column: 1; }
+  .head h1 { max-width: 18ch; }
+}

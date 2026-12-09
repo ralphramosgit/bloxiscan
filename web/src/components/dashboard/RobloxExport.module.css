@@ -1,0 +1,57 @@
+.export {
+  display: grid;
+  gap: var(--s-5);
+  padding: var(--s-5);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  animation: swap-in var(--m-panel) var(--m-ease-enter) both;
+}
+
+.route {
+  display: grid;
+  gap: var(--s-2);
+}
+.route + .route {
+  padding-top: var(--s-5);
+  border-top: 1px solid var(--line);
+}
+.route h3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font: 500 var(--t-body) / 1.4 var(--font-text);
+  letter-spacing: 0;
+}
+
+.steps {
+  counter-reset: step;
+  display: grid;
+  gap: 6px;
+}
+.steps li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: var(--s-2);
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+.steps li::before {
+  content: counter(step);
+  font: 500 var(--t-label) / 24px var(--font-mono);
+  color: var(--muted);
+}
+
+.body {
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+
+.action {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  margin-left: calc(-1 * var(--s-2));
+}
+.action > p { margin-left: var(--s-2); }

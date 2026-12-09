@@ -1,0 +1,85 @@
+.drop {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: var(--s-2);
+  min-height: 164px;
+  padding: var(--s-6) var(--s-5);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color var(--m-out) var(--ease), background-color var(--m-out) var(--ease);
+}
+.drop:hover,
+.drop[data-over] {
+  border-color: color-mix(in oklab, var(--ink) 55%, transparent);
+  background: color-mix(in oklab, var(--bg) 88%, var(--ink));
+  transition-duration: var(--m-in);
+}
+.drop[data-over] { border-style: solid; }
+.drop[data-invalid] { border-color: var(--danger); }
+.drop:has(input:focus-visible) { outline: 2px solid var(--action); outline-offset: 2px; }
+
+.dropIcon {
+  color: var(--muted);
+  margin-bottom: var(--s-1);
+  transition: transform var(--m-out) var(--ease);
+}
+@media (hover: hover) and (pointer: fine) {
+  .drop:hover .dropIcon, .drop[data-over] .dropIcon { transform: translateY(-2px); transition-duration: var(--m-in); }
+}
+.dropTitle {
+  font-weight: 500;
+  font-size: var(--t-body);
+}
+
+/* "Record a video" opens the camera: phones and tablets only */
+.record { justify-self: start; display: none; }
+@media (pointer: coarse) {
+  .record { display: inline-flex; }
+}
+
+.picked {
+  display: flex;
+  gap: var(--s-4);
+  align-items: center;
+  padding: var(--s-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+.thumb {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 160px;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.thumb[data-portrait="true"] { width: 72px; aspect-ratio: 9 / 16; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; }
+
+.info { min-width: 0; display: grid; gap: 2px; }
+.fileName {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.facts { font-size: var(--t-small); color: var(--muted); }
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  margin-left: calc(-1 * var(--s-2));
+}
+
+.warning {
+  font-size: var(--t-small);
+  line-height: 1.5;
+  color: var(--ink-2);
+  padding-left: var(--s-3);
+  border-left: 2px solid var(--line-strong);
+}

@@ -1,0 +1,59 @@
+.head {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--s-4) var(--gutter);
+  align-items: end;
+  padding-block: var(--s-7);
+}
+.head h1 { grid-column: 1 / span 7; max-width: 14ch; }
+.lead {
+  grid-column: 8 / -1;
+  font-size: var(--t-lead);
+  line-height: 1.55;
+  max-width: 44ch;
+}
+
+/* the outline: four stages a row, two on a tablet, one on a phone */
+.outline {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--gutter);
+}
+.stage {
+  display: grid;
+  align-content: start;
+  gap: var(--s-2);
+  min-height: 200px;
+  padding: var(--s-5);
+}
+.num {
+  font-size: var(--t-label);
+  color: var(--muted);
+  margin-bottom: var(--s-5);
+}
+.stage h2 {
+  font-size: 20px;
+  line-height: 1.25;
+}
+.source {
+  font-size: var(--t-label);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.back {
+  display: flex;
+  padding-block: var(--s-7) var(--s-9);
+  margin-left: calc(-1 * var(--s-2));
+}
+
+@media (max-width: 1023px) {
+  .head { grid-template-columns: minmax(0, 1fr); padding-block: var(--s-6); }
+  .head h1, .lead { grid-column: 1; }
+  .outline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 639px) {
+  .outline { grid-template-columns: minmax(0, 1fr); gap: var(--s-3); }
+  .stage { min-height: 0; }
+  .num { margin-bottom: var(--s-2); }
+}

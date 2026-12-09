@@ -1,0 +1,28 @@
+/* Two columns on the page's 12: the context on the left five, the work surface on the right seven.
+   Before a scan the guide, then the example scan, then the form (on a phone in that order; on a
+   desktop the example runs across under the other two). After a scan starts the work surface comes
+   first in the source, so on a phone the progress and the model lead. */
+.board {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--gutter);
+  align-items: start;
+  padding-bottom: var(--s-9);
+}
+
+.side { grid-column: 1 / span 5; grid-row: 1; }
+.main { grid-column: 6 / -1; grid-row: 1; }
+/* the example scan: under the guide and the form, across the page */
+.wide { grid-column: 1 / -1; grid-row: 2; }
+
+/* a new screen of the scan arrives once, 8px up */
+.swap { animation: swap-in var(--m-slide) var(--m-ease-enter) both; }
+
+@media (max-width: 1023px) {
+  .board { grid-template-columns: minmax(0, 1fr); gap: var(--s-5); }
+  .side, .main, .wide { grid-column: 1; grid-row: auto; }
+}
+
+@media (max-width: 639px) {
+  .board { padding-bottom: var(--s-8); }
+}

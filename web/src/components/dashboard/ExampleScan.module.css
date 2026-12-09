@@ -1,0 +1,84 @@
+.example {
+  padding: var(--s-6);
+  display: grid;
+  gap: var(--s-5);
+}
+
+/* the heading left, its line from the split, as on the page head */
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s-2) var(--s-6);
+}
+.lead {
+  max-width: 52ch;
+  color: var(--ink-2);
+  line-height: 1.55;
+}
+
+/* video | model | facts: the video's 9:16 sets the row, the model fills it */
+.grid {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 6fr) minmax(0, 3fr);
+  grid-template-areas: "video model facts";
+  gap: var(--gutter);
+  align-items: stretch;
+}
+.video {
+  grid-area: video;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 9 / 16;
+  object-fit: cover;
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+}
+.model { grid-area: model; }
+
+.facts {
+  grid-area: facts;
+  display: grid;
+  align-content: space-between;
+  gap: var(--s-5);
+}
+.facts dl { display: grid; }
+.facts dl > div {
+  display: grid;
+  gap: 2px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.facts dl > div:first-child { padding-top: 0; }
+.facts dt {
+  font-size: var(--t-label);
+  font-weight: 500;
+  color: var(--muted);
+}
+.facts dd { font-size: 15px; }
+.facts :global(.btn) {
+  justify-self: start;
+  margin-left: calc(-1 * var(--s-2));
+}
+
+@media (min-width: 640px) and (max-width: 1023px) {
+  .grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    grid-template-areas: "video model" "facts facts";
+  }
+  .facts dl { grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: var(--s-5); }
+  .facts dl > div:nth-child(-n + 3) { padding-top: 0; }
+}
+
+@media (max-width: 639px) {
+  .example { padding: var(--s-5); }
+  .grid {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    grid-template-areas: "model model" "video facts";
+    gap: var(--s-4);
+  }
+  .facts { align-content: start; }
+  .facts dd { font-size: var(--t-small); }
+  .facts :global(.btn) { height: auto; min-height: 44px; white-space: normal; text-align: left; }
+}

@@ -1,0 +1,90 @@
+.header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: var(--nav);
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+
+.bar {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--s-6);
+}
+
+.logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  font: var(--display-weight) 20px/1 var(--font-display);
+  letter-spacing: -0.03em;
+  text-decoration: none;
+  color: var(--action);
+}
+.logo span { color: var(--ink); }
+
+.nav { display: flex; gap: var(--s-5); }
+
+.navLink {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: var(--nav);
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--muted);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color var(--m-out) var(--ease);
+}
+/* the drawn underline, 4px under the word */
+.navLink::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(50% - 15px);
+  height: 1px;
+  background: currentColor;
+  transform: scaleX(0);
+  transform-origin: right;
+  transition: transform var(--m-out) var(--ease);
+}
+.navLink:hover { color: var(--ink); transition-duration: var(--m-in); }
+.navLink:hover::after { transform: scaleX(1); transform-origin: left; transition-duration: var(--m-in); }
+/* the current page: a 2px bar under the word, still */
+.navLink[aria-current="page"] { color: var(--ink); }
+.navLink[aria-current="page"]::after {
+  bottom: -1px;
+  height: 2px;
+  transform: none;
+  transition: none;
+}
+
+.status {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--t-label);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.status[data-mode="http"] .dot { background: #6fd39a; }
+
+@media (max-width: 639px) {
+  .bar { gap: var(--s-4); }
+  .logo span { display: none; }
+  .logo { min-width: 44px; }
+  .nav { gap: var(--s-4); }
+  .status { font-size: 12px; }
+}

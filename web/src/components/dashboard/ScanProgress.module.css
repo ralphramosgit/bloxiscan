@@ -1,0 +1,113 @@
+.panel {
+  padding: var(--s-6);
+  display: grid;
+  gap: var(--s-5);
+}
+
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s-2) var(--s-4);
+}
+.meta {
+  font-size: var(--t-small);
+  color: var(--muted);
+}
+
+.track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+.fill {
+  display: block;
+  height: 100%;
+  background: var(--action);
+  transform-origin: left;
+  transition: transform 400ms linear;
+}
+
+.error {
+  padding: var(--s-4);
+  border: 1px solid color-mix(in oklab, var(--danger) 45%, transparent);
+  border-radius: var(--r-md);
+  background: color-mix(in oklab, var(--danger) 7%, var(--surface));
+  line-height: 1.55;
+}
+
+.stages {
+  display: grid;
+}
+.stages li {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  gap: var(--s-3);
+  align-items: start;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.stages li:last-child { border-bottom: 0; }
+.stages li > :first-child { margin-top: 4px; }
+
+.stageText {
+  display: grid;
+  gap: 2px;
+}
+.stageLabel {
+  font-weight: 500;
+}
+.stages li[data-state="waiting"] .stageLabel { color: var(--muted); font-weight: 400; }
+.detail {
+  font-size: var(--t-small);
+  color: var(--muted);
+}
+.seconds {
+  font-size: var(--t-small);
+  color: var(--muted);
+  padding-top: 2px;
+}
+
+/* state glyphs, 14px, square like the mark's block */
+.waiting {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 2px;
+}
+.spinner {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--line-strong);
+  border-top-color: var(--ink);
+  border-radius: 50%;
+  animation: spin 800ms linear infinite;
+}
+.glyphDone {
+  width: 14px;
+  height: 14px;
+  padding: 1px;
+  border-radius: 2px;
+  background: var(--action);
+  color: var(--action-ink);
+}
+.glyphFailed {
+  width: 14px;
+  height: 14px;
+  color: var(--danger);
+}
+
+.foot {
+  display: flex;
+  margin-left: calc(-1 * var(--s-2));
+}
+.panel[data-kind="failed"] .foot { margin-left: 0; }
+
+@media (max-width: 639px) {
+  .panel { padding: var(--s-5); }
+  .panel[data-kind="failed"] .foot :global(.btn) { width: 100%; }
+}
