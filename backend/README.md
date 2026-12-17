@@ -22,7 +22,7 @@ browser ──POST /scans──▶ API Gateway (HTTP API) ─▶ Lambda backend/
 |---|---|
 | API (the contract in `web/README.md`) | `backend/api/app.py` |
 | GPU job | `backend/worker/run_scan.py`, image from `backend/Dockerfile` |
-| Masks on Linux | `scripts/make_masks.py`: IS-Net via ONNX Runtime, in place of `make_masks.swift`. On the plush toy and the conditioner bottle its masks match Apple Vision's at 97.5% IoU. |
+| Masks on Linux | `scripts/make_masks.py`: BiRefNet (general, lite) via ONNX Runtime, in place of `make_masks.swift`. IS-Net, which did this before, lost the conditioner bottle's pump head in 11 of 100 frames, and carving then removed it from the model ([results/masking_networks.md](../results/masking_networks.md)). IS-Net is still in the image as the fallback if BiRefNet can't run. |
 | Step pictures, scores and the zip | `bloxiscan/steps.py` and `bloxiscan/score.py`, called at the end of every scan, also one that fails. They add a few seconds. |
 | AWS resources | `infra/backend.yaml` (stack `bloxiscan-backend`) |
 | IAM user, deploy role, permissions | `infra/bootstrap.yaml` (stack `bloxiscan-bootstrap`, deployed once as an admin) |
@@ -124,7 +124,9 @@ COLMAP_GPU=0 MASK_MODEL=~/models/isnet-general-use.onnx python backend/worker/ru
   --options '{"name":"plush_toy","scale":{"mode":"height","heightM":0.12},"triangleBudget":20000,"textureSize":1024}'
 ```
 
-The model is at https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx.
+That IS-Net file is at https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx.
+The cloud uses [BiRefNet-general-lite](https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx)
+(save it as `birefnet-general-lite.onnx`), which takes about 30 s a frame without a GPU.
 
 ## Upload to Roblox Studio
 

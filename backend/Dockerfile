@@ -11,7 +11,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/venv
 
-# The mask network (IS-Net, general use), checked against its published hash
+# The fallback mask network (IS-Net, general use), checked against its published hash
 RUN mkdir -p /app/models \
  && curl -fsSL -o /app/models/isnet-general-use.onnx \
         https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx \
@@ -20,6 +20,12 @@ RUN mkdir -p /app/models \
 COPY backend/worker/requirements.txt /tmp/worker-requirements.txt
 RUN pip install --upgrade pip && pip install -r /tmp/worker-requirements.txt
 
+# The mask network: BiRefNet (general, lite), which keeps the thin parts and holes IS-Net misses.
+# After the packages, so adding it didn't mean installing them all again
+RUN curl -fsSL -o /app/models/birefnet-general-lite.onnx \
+        https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx \
+ && echo "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333  /app/models/birefnet-general-lite.onnx" | sha256sum -c -
+
 WORKDIR /app
 COPY bloxiscan/ bloxiscan/
 COPY scripts/ scripts/
@@ -27,6 +33,6 @@ COPY backend/worker/ backend/worker/
 # Fail here, not at scan time, if ONNX Runtime's CUDA provider can't load (it would mask on the CPU)
 RUN python backend/worker/check_gpu_libs.py
 
-ENV MASK_MODEL=/app/models/isnet-general-use.onnx COLMAP_GPU=1
+ENV MASK_MODEL=/app/models/birefnet-general-lite.onnx MASK_MODEL_FALLBACK=/app/models/isnet-general-use.onnx COLMAP_GPU=1
 ENTRYPOINT ["/opt/nvidia/nvidia_entrypoint.sh"]
 CMD ["python", "/app/backend/worker/run_scan.py", "--workdir", "/tmp/scan"]

@@ -14,7 +14,9 @@ Environment (set by the Batch job definition and the API's submit_job):
     JOB_ID       the scan's id (DynamoDB key, S3 prefix)
     TABLE        DynamoDB table
     BUCKET       S3 bucket: uploads/<id>/video.*  ->  results/<id>/<name>.glb, the zip and steps/
-    MASK_MODEL   isnet-general-use.onnx
+    MASK_MODEL   the network that traces the object, birefnet-general-lite.onnx
+    MASK_MODEL_FALLBACK   used if that one can't run, isnet-general-use.onnx (optional)
+    CARVE_KEEP   keep a voxel if it's inside this share of the outlines that see it, default 0.875
     COLMAP_GPU   1 on the GPU box, 0 to run COLMAP on the CPU
 
 Local run, no AWS (prints the job record instead of writing it):
@@ -356,25 +358,34 @@ class MasksAhead:
         self.raw = work / "masks_raw"
         self.fraction = 0.0
         self.result = None
-        model = os.environ.get("MASK_MODEL", str(REPO / "models/isnet-general-use.onnx"))
+        models = [os.environ.get("MASK_MODEL", str(REPO / "models/birefnet-general-lite.onnx")),
+                  os.environ.get("MASK_MODEL_FALLBACK")]
         chosen = work / "images_shape"
         chosen.mkdir()
         for name in shape_frames(sorted(p.name for p in (work / "images").iterdir())):
             os.link(work / "images" / name, chosen / name)
         self.count = len(list(chosen.iterdir()))
-        cmd = [PY, REPO / "scripts/make_masks.py", chosen, self.raw, "--model", model,
-               "--workers", str(max(2, (os.cpu_count() or 4) // 2))]
-        self.thread = threading.Thread(target=self._run, args=(cmd,), daemon=True)
+        cmds = {m: [PY, REPO / "scripts/make_masks.py", chosen, self.raw, "--model", m,
+                    "--workers", str(max(2, (os.cpu_count() or 4) // 2))] for m in models if m}
+        if len(cmds) > 1 and os.environ.get("COLMAP_GPU", "1") != "0":
+            cmds[models[0]] += ["--require-gpu"]
+        self.note = work / "mask_network.txt"          # which one traced them, for the pictures
+        self.thread = threading.Thread(target=self._run, args=(cmds,), daemon=True)
         self.thread.start()
 
-    def _run(self, cmd):
+    def _run(self, cmds):
         def on_line(line):
             if m := re.match(r"\s*(\d+)/(\d+)$", line):
                 self.fraction = int(m.group(1)) / int(m.group(2))
-        try:
-            self.result = run(cmd, on_line)
-        except OSError as e:
-            self.result = (1, [str(e)])
+        for model, cmd in cmds.items():
+            try:
+                self.result = run(cmd, on_line)
+            except OSError as e:
+                self.result = (1, [str(e)])
+            if self.result[0] == 0:
+                self.note.write_text(Path(model).stem)
+                return
+            print(f"{Path(model).name} didn't work: {last_message(self.result[1])}", flush=True)
 
 
 def stage_masks(rec, work, ahead):
@@ -412,6 +423,7 @@ def stage_mesh(rec, work, out, options):
     scale = options["scale"]
     args = [PY, "-u", REPO / "scripts/make_mesh.py", work / "points.ply", "--out", out,
             "--depth", "8", "--cameras", work / "dense/0/sparse_txt", "--masks", work / "masks",
+            "--carve-keep", os.environ.get("CARVE_KEEP", "0.875"),   # results/masking_networks.md
             "--texture", work / "dense/0/images",
             "--target", str(options["triangleBudget"]), "--texture-size", str(options["textureSize"])]
 

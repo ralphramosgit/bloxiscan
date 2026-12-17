@@ -327,7 +327,9 @@ def step_outlines(s):
         top.append((f"Frame {int(Path(im.name).stem.split('_')[-1])}" if i else "Before: the frames", c.picture(p)))
         bottom.append(("" if i else "After: the traced outlines", c.picture(tint(p, m))))
     n = sum(len(list((s.work / f).glob("*.png"))) for f in ("masks", "masks_held"))
-    return sheet([top, bottom]), (f"A segmentation network (IS-Net) marks the object in {n} frames, shown in green. Everything "
+    note = s.work / "mask_network.txt"
+    network = "IS-Net" if note.exists() and "isnet" in note.read_text() else "BiRefNet"
+    return sheet([top, bottom]), (f"A segmentation network ({network}) marks the object in {n} frames, shown in green. Everything "
                                   "after this step trusts these outlines: a hole or thin part they miss is gone for good.")
 
 

@@ -1,16 +1,18 @@
 """Object masks on any OS: the Linux stand-in for scripts/make_masks.swift.
 
     python scripts/make_masks.py work/obj/dense/0/images work/obj/masks \
-        --model models/isnet-general-use.onnx
+        --model models/birefnet-general-lite.onnx
 
 Apple's Vision framework (make_masks.swift) only runs on a Mac, and the AWS
 backend runs Linux. This script makes the same files, <frame>.png with the
-object white and everything else black, from a salient-object network run with
-ONNX Runtime: IS-Net (DIS, general use) or U^2-Net, the models rembg ships.
+object white and everything else black, from a segmentation network run with ONNX
+Runtime: BiRefNet, IS-Net or U^2-Net, the models rembg ships. BiRefNet (Zheng et al.,
+2024) is the one to use: it keeps thin parts and the holes in handles, which IS-Net
+often misses. It needs about 5 GB of memory, so IS-Net is there for a small machine.
 
 Per frame:
   1. lib   the network predicts how likely each pixel belongs to the main subject
-  2. ours  min-max normalise, resize back, threshold at --threshold
+  2. ours  turn that into 0..1, resize back, threshold at --threshold
   3. ours  drop specks under --min-area of the frame (the object is never that small)
 """
 import argparse
@@ -27,14 +29,19 @@ import onnxruntime as ort
 
 # (input size, mean, std) for each network, as rembg feeds them
 PRESETS = {
+    "birefnet": (1024, (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
     "isnet": (1024, (0.5, 0.5, 0.5), (1.0, 1.0, 1.0)),
     "u2net": (320, (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
 }
 
 
 def preset_for(model_path):
+    return PRESETS[family(model_path)]
+
+
+def family(model_path):
     name = Path(model_path).name.lower()
-    return PRESETS["isnet" if "isnet" in name else "u2net"]
+    return next((k for k in ("birefnet", "isnet") if k in name), "u2net")
 
 
 class SubjectMasker:
@@ -52,11 +59,13 @@ class SubjectMasker:
             opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
         if threads:
             opts.intra_op_num_threads = threads
-        providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider")
-                     if p in ort.get_available_providers()]
+        # HEURISTIC: by default cuDNN times every way to run each convolution on the first frame
+        wanted = [("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}), ("CPUExecutionProvider", {})]
+        providers = [p for p in wanted if p[0] in ort.get_available_providers()]
         self.sess = ort.InferenceSession(str(model_path), opts, providers=providers)
         self.input = self.sess.get_inputs()[0].name
         self.size, self.mean, self.std = preset_for(model_path)
+        self.logits = family(model_path) == "birefnet"      # its output still needs the sigmoid
         self.provider = self.sess.get_providers()[0]
 
     def prepare(self, rgb):
@@ -69,11 +78,13 @@ class SubjectMasker:
     def predict(self, x):
         return self.sess.run(None, {self.input: x})[0][0, 0]
 
-    @staticmethod
-    def finish(pred, w, h):
+    def finish(self, pred, w, h):
         """Raw network output -> probability at the frame's own size."""
-        lo, hi = float(pred.min()), float(pred.max())
-        pred = (pred - lo) / max(hi - lo, 1e-6)
+        if self.logits:
+            pred = 1 / (1 + np.exp(-np.clip(pred, -30, 30)))
+        else:
+            lo, hi = float(pred.min()), float(pred.max())
+            pred = (pred - lo) / max(hi - lo, 1e-6)
         return cv2.resize(pred, (w, h), interpolation=cv2.INTER_LINEAR)
 
     def probability(self, rgb):
@@ -97,11 +108,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("images", help="frames, normally the undistorted dense/0/images")
     ap.add_argument("out", help="mask folder: <frame>.png, white = object")
-    ap.add_argument("--model", required=True, help="isnet-general-use.onnx or u2net.onnx")
+    ap.add_argument("--model", required=True, help="birefnet-general-lite.onnx, isnet-general-use.onnx or u2net.onnx")
     ap.add_argument("--threshold", type=float, default=0.5)
     ap.add_argument("--min-area", type=float, default=0.002,
                     help="drop pieces smaller than this fraction of the frame")
     ap.add_argument("--threads", type=int, default=0, help="CPU threads (0 = all)")
+    ap.add_argument("--require-gpu", action="store_true",
+                    help="stop instead of running on the CPU, where a big network takes 10 s or more a frame")
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 4,
                     help="threads that read, clean and save frames beside the network")
     a = ap.parse_args()
@@ -115,6 +128,8 @@ def main():
     cv2.setNumThreads(1)          # each worker thread below handles a whole frame on its own
     masker = SubjectMasker(a.model, a.threads)
     print(f"{len(frames)} frames, {Path(a.model).name} on {masker.provider}", flush=True)
+    if a.require_gpu and masker.provider != "CUDAExecutionProvider":
+        sys.exit(f"{Path(a.model).name} can't use the GPU here")
 
     def load(path):
         rgb = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)

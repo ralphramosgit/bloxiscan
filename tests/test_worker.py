@@ -90,3 +90,22 @@ def test_size_errors_compare_like_with_like():
     options = {"name": "mug", "measured": {"widthM": 0.12, "depthM": 0.08}}
     rows = dict(run_scan.data_rows(options, [], metrics))
     assert rows["Width error"] == "+2.5%" and rows["Depth error"] == "+0.0%"
+
+
+def test_masks_fall_back_to_the_second_network(tmp_path, monkeypatch):
+    """When the first network can't run, the second one traces the outlines and the scan goes on."""
+    (tmp_path / "images").mkdir()
+    for i in range(3):
+        (tmp_path / f"images/frame_{i:06d}.jpg").write_bytes(b"x")
+    tried = []
+
+    def fake_run(cmd, on_line=None, **_):
+        tried.append(str(cmd[cmd.index("--model") + 1]))
+        return (1, ["out of memory"]) if "birefnet" in tried[-1] else (0, ["Wrote 3 masks"])
+    monkeypatch.setattr(run_scan, "run", fake_run)
+    monkeypatch.setenv("MASK_MODEL", "/m/birefnet-general-lite.onnx")
+    monkeypatch.setenv("MASK_MODEL_FALLBACK", "/m/isnet-general-use.onnx")
+    ahead = run_scan.MasksAhead(tmp_path)
+    ahead.thread.join(5)
+    assert ahead.result[0] == 0 and len(tried) == 2
+    assert (tmp_path / "mask_network.txt").read_text() == "isnet-general-use"
