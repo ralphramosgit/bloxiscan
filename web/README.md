@@ -53,7 +53,8 @@ The client is [src/lib/api/http.ts](src/lib/api/http.ts); every type is in
 | `POST /scans/:id/start` | none | 202, queues the pipeline |
 | `GET /scans/:id` | none | `ScanJob` |
 | `POST /scans/:id/cancel` | none | 204 |
-| `POST /scans/:id/roblox` | none | `{ assetId, url }` |
+| `GET /roblox/config` | none | `{ clientId }`, null until the Roblox app is set up |
+| `POST /scans/:id/roblox` | `{ code, codeVerifier }`, then `{ uploadId }` | `{ status: "done", assetId, url, moderation }`, or 202 `{ status: "processing", uploadId }` |
 
 - `uploadUrl` is an S3 presigned PUT. Any `uploadHeaders` are sent with it, along with
   `Content-Type`.
@@ -93,6 +94,8 @@ The client is [src/lib/api/http.ts](src/lib/api/http.ts); every type is in
 | `src/app/how-it-works/` | Placeholder for the write-up on the pipeline |
 | `src/components/dashboard/` | Recording guide, example scan, form, progress, result, Roblox export |
 | `src/lib/api/` | API types, the HTTP client and the mock |
+| `src/lib/roblox.ts` | Signing in with Roblox (OAuth with PKCE, in a pop-up) |
+| `src/app/roblox/callback/` | Where Roblox sends the pop-up back to |
 | `src/lib/example.ts` | The plush toy example: video, GLB and its real metrics |
 | `src/lib/stages.ts` | The eight pipeline stages and their labels |
 | `src/lib/config.ts` | Triangle limit, default height, marker size, video length warnings |

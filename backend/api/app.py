@@ -6,7 +6,8 @@ Implements the contract the frontend calls (web/src/lib/api/http.ts, web/README.
     POST /scans/{id}/start    check the upload and hand it to the waiting job -> 202
     GET  /scans/{id}          the job: status, eight stages, result or error
     POST /scans/{id}/cancel   stop the Batch job                              -> 204
-    POST /scans/{id}/roblox   upload the GLB to Roblox through Open Cloud
+    POST /scans/{id}/roblox   upload the GLB to the signed-in visitor's Roblox account
+    GET  /roblox/config       the Roblox app's public client ID, for the sign-in page
 
 The Batch job is submitted when the upload begins, not when it ends: the GPU machine takes
 a few minutes to start, and the upload covers part of that. The worker waits for /start.
@@ -24,6 +25,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -307,97 +309,189 @@ def cancel_scan(job_id):
 
 
 # ------------------------------------------------------------------ Roblox
-def roblox_settings():
+# "Upload to Roblox Studio" puts the model in the visitor's own Roblox inventory. They sign in on
+# Roblox's page (OAuth 2.0 with PKCE) and the site gets a one-time code, which this exchanges for
+# a 15-minute access token. The app's client ID and secret are in SSM Parameter Store.
+ROBLOX = "https://apis.roblox.com"
+ROBLOX_SCOPES = {"asset:read", "asset:write"}
+SIGN_IN_AGAIN = "The Roblox sign-in ran out. Click Upload to Roblox Studio and sign in again."
+
+
+def roblox_app():
+    """(client ID, client secret), or (None, None) when the app isn't set up."""
     try:
-        got = ssm.get_parameters(Names=[f"{ROBLOX_PARAMS}/api-key", f"{ROBLOX_PARAMS}/creator-id"],
+        got = ssm.get_parameters(Names=[f"{ROBLOX_PARAMS}/client-id", f"{ROBLOX_PARAMS}/client-secret"],
                                  WithDecryption=True)["Parameters"]
-    except ClientError:
+    except ClientError as e:
+        print(f"couldn't read the Roblox app's settings: {e!r}")
         got = []
-    vals = {p["Name"].rsplit("/", 1)[1]: p["Value"] for p in got}
-    if "api-key" not in vals or "creator-id" not in vals:
-        raise ApiError(501, "Upload to Roblox isn't set up on this server yet. Download the GLB and "
-                            "use Import 3D in Roblox Studio instead.")
-    return vals["api-key"], vals["creator-id"]
+    vals = {p["Name"].rsplit("/", 1)[1]: p["Value"].strip() for p in got}
+    if not vals.get("client-id") or not vals.get("client-secret"):
+        return None, None
+    return vals["client-id"], vals["client-secret"]
 
 
-def roblox_call(req):
+def roblox_config():
+    """What the site needs to open Roblox's sign-in page. The client ID is public; the secret isn't."""
+    return reply(200, {"clientId": roblox_app()[0]})
+
+
+def roblox_call(path, token=None, data=None, content_type=None):
+    """One call to Roblox's API -> its JSON. Raises urllib's HTTPError on a refusal."""
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(f"{ROBLOX}{path}", data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=18) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def refusal(e):
+    """The readable part of a Roblox error response."""
+    raw = e.read().decode("utf-8", "replace")
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return json.loads(r.read() or b"{}")
+        body = json.loads(raw)
+        errors = body.get("errors") or [{}]
+        text = body.get("message") or body.get("error_description") or errors[0].get("message") or ""
+    except (ValueError, AttributeError, IndexError):
+        text = ""
+    return str(text)[:200] or f"error {e.code}"
+
+
+def roblox_sign_in(code, verifier):
+    """One-time code -> (access token, Roblox user ID). The refresh token is dropped on purpose:
+    the site asks people to sign in for each upload rather than keeping access to their account."""
+    client_id, secret = roblox_app()
+    if not client_id:
+        raise ApiError(501, "Uploading to Roblox isn't set up on this server yet. Download the GLB and "
+                            "use Import 3D in Roblox Studio instead.")
+    form = urllib.parse.urlencode({"grant_type": "authorization_code", "code": code, "code_verifier": verifier,
+                                   "client_id": client_id, "client_secret": secret}).encode()
+    try:
+        tokens = roblox_call("/oauth/v1/token", data=form, content_type="application/x-www-form-urlencoded")
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:300]
-        raise ApiError(502, f"Roblox refused the upload ({e.code}): {detail}") from None
+        print(f"Roblox refused the sign-in code: {e.code} {refusal(e)}")
+        raise ApiError(502 if e.code >= 500 else 400, SIGN_IN_AGAIN) from None
+    if not ROBLOX_SCOPES <= set(str(tokens.get("scope", "")).split()):
+        raise ApiError(403, "Roblox didn't give permission to upload. Try again and allow both asset permissions.")
+    token = tokens["access_token"]
+    try:
+        return token, str(roblox_call("/oauth/v1/userinfo", token)["sub"])
+    except urllib.error.HTTPError as e:
+        print(f"Roblox refused the user lookup: {e.code} {refusal(e)}")
+        raise ApiError(502, SIGN_IN_AGAIN) from None
 
 
-def poll_operation(api_key, op_path, deadline):
-    url = f"https://apis.roblox.com/assets/v1/{op_path}"
-    while time.time() < deadline:
-        op = roblox_call(urllib.request.Request(url, headers={"x-api-key": api_key}))
+def roblox_create(token, user_id, name, glb):
+    """Send the GLB as a Model owned by user_id. Returns the operation to poll."""
+    meta = {"assetType": "Model", "displayName": name[:50],
+            "description": "Scanned from a phone video with Bloxiscan",
+            "creationContext": {"creator": {"userId": user_id}}}
+    boundary = "bloxiscan" + uuid.uuid4().hex
+    body = b"".join([
+        f'--{boundary}\r\nContent-Disposition: form-data; name="request"\r\n\r\n'.encode()
+        + json.dumps(meta).encode() + b"\r\n",
+        f'--{boundary}\r\nContent-Disposition: form-data; name="fileContent"; filename="{name}.glb"\r\n'
+        f"Content-Type: model/gltf-binary\r\n\r\n".encode() + glb + b"\r\n",
+        f"--{boundary}--\r\n".encode(),
+    ])
+    try:
+        op = roblox_call("/assets/v1/assets", token, body, f"multipart/form-data; boundary={boundary}")
+    except urllib.error.HTTPError as e:
+        raise ApiError(502, f"Roblox refused the upload: {refusal(e)}") from None
+    op_id = str(op.get("operationId") or str(op.get("path", "")).rsplit("/", 1)[-1])
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", op_id):
+        raise ApiError(502, "Roblox didn't confirm the upload. Try again in a minute.")
+    return op_id
+
+
+def roblox_result(token, op_id, wait):
+    """The finished asset, or None if Roblox is still working on it after `wait` seconds."""
+    end = time.time() + wait
+    while True:
+        try:
+            op = roblox_call(f"/assets/v1/operations/{op_id}", token)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise ApiError(400, SIGN_IN_AGAIN) from None
+            if e.code != 429 and e.code < 500:
+                raise ApiError(502, f"Roblox lost track of the upload: {refusal(e)}") from None
+            op = {}                # busy: ask again
+        failed = op.get("error") or op.get("status")
+        if op.get("done") and op.get("response"):
+            asset = op["response"]
+            asset_id = str(asset["assetId"])
+            return {"status": "done", "assetId": asset_id,
+                    "url": f"https://create.roblox.com/dashboard/creations/store/{asset_id}/configure",
+                    "moderation": (asset.get("moderationResult") or {}).get("moderationState")}
         if op.get("done"):
-            if "error" in op:
-                raise ApiError(502, f"Roblox rejected the model: {op['error'].get('message', op['error'])}")
-            return op["response"]["assetId"]
+            detail = failed.get("message") if isinstance(failed, dict) else failed
+            raise ApiError(502, f"Roblox rejected the model: {str(detail or 'no reason given')[:200]}")
+        if time.time() + 1.5 > end:
+            return None
         time.sleep(1.5)
-    return None
 
 
-def asset_reply(asset_id):
-    return reply(200, {"assetId": str(asset_id),
-                       "url": f"https://create.roblox.com/dashboard/creations/store/{asset_id}/configure"})
-
-
-def export_roblox(job_id, deadline):
+def export_roblox(job_id, body):
+    """Start an upload ({code, codeVerifier} from the sign-in) or ask about one ({uploadId})."""
     item = get_job(job_id)
     if item["status"] != "done":
         raise ApiError(409, "The scan hasn't finished yet.")
-    if item.get("robloxAssetId"):
-        return asset_reply(item["robloxAssetId"])
-    api_key, creator = roblox_settings()
-    op_path = item.get("robloxOperation")
-    if not op_path:
-        r = json.loads(item["result"])
+
+    upload_id = str(body.get("uploadId") or "")
+    if upload_id:
+        key = {"jobId": f"roblox-{upload_id}"}
+        up = table.get_item(Key=key).get("Item") if re.fullmatch(r"[0-9a-f]{32}", upload_id) else None
+        if not up or up["scan"] != job_id or "token" not in up or up["expiresAt"] < time.time():
+            raise ApiError(404, SIGN_IN_AGAIN)
+        done = roblox_result(up["token"], up["operation"], wait=4)
+        if not done:
+            return reply(202, {"status": "processing", "uploadId": upload_id})
+        table.update_item(Key=key, UpdateExpression="REMOVE #t", ExpressionAttributeNames={"#t": "token"})
+        return reply(200, done)
+
+    code, verifier = str(body.get("code") or ""), str(body.get("codeVerifier") or "")
+    if not 0 < len(code) <= 4096 or not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier):
+        raise ApiError(400, "Sign in with Roblox first.")
+    r = json.loads(item["result"])
+    try:
         glb = s3.get_object(Bucket=BUCKET, Key=r["glbKey"])["Body"].read()
-        if len(glb) > 20 * 1024 * 1024:
-            raise ApiError(413, "Roblox takes models up to 20 MB; this one is larger.")
-        meta = {"assetType": "Model", "displayName": r["name"][:50],
-                "description": "Scanned from a phone video with Bloxiscan",
-                "creationContext": {"creator": {"userId": str(creator)}}}
-        boundary = "bloxiscan" + uuid.uuid4().hex
-        parts = [
-            f'--{boundary}\r\nContent-Disposition: form-data; name="request"\r\n\r\n'.encode()
-            + json.dumps(meta).encode() + b"\r\n",
-            f'--{boundary}\r\nContent-Disposition: form-data; name="fileContent"; filename="{r["name"]}.glb"\r\n'
-            f"Content-Type: model/gltf-binary\r\n\r\n".encode() + glb + b"\r\n",
-            f"--{boundary}--\r\n".encode(),
-        ]
-        op = roblox_call(urllib.request.Request(
-            "https://apis.roblox.com/assets/v1/assets", data=b"".join(parts), method="POST",
-            headers={"x-api-key": api_key, "Content-Type": f"multipart/form-data; boundary={boundary}"}))
-        op_path = op.get("path") or f"operations/{op.get('operationId')}"
-        table.update_item(Key={"jobId": job_id}, UpdateExpression="SET robloxOperation = :o",
-                          ExpressionAttributeValues={":o": op_path})
-    asset_id = poll_operation(api_key, op_path, deadline)
-    if not asset_id:
-        raise ApiError(504, "Roblox is still processing the model. Press Upload again in a minute.")
-    table.update_item(Key={"jobId": job_id}, UpdateExpression="SET robloxAssetId = :a",
-                      ExpressionAttributeValues={":a": str(asset_id)})
-    return asset_reply(asset_id)
+    except ClientError:
+        raise ApiError(410, "This model is no longer stored. Scan the object again.") from None
+    if len(glb) > 20 * 1024 * 1024:
+        raise ApiError(413, "Roblox takes models up to 20 MB; this one is larger.")
+    token, user_id = roblox_sign_in(code, verifier)
+    op_id = roblox_create(token, user_id, r["name"], glb)
+    done = roblox_result(token, op_id, wait=3)
+    if done:
+        return reply(200, done)
+    # Still processing: keep the token for the next calls, at most its own 15 minutes
+    upload_id = uuid.uuid4().hex
+    table.put_item(Item={"jobId": f"roblox-{upload_id}", "scan": job_id, "operation": op_id, "token": token,
+                         "expiresAt": int(time.time()) + 840})
+    return reply(202, {"status": "processing", "uploadId": upload_id})
 
 
 # ----------------------------------------------------------------- handler
+def json_body(event):
+    raw = event.get("body") or "{}"
+    if event.get("isBase64Encoded"):
+        raw = base64.b64decode(raw).decode()
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ApiError(400, "The request body isn't JSON.") from None
+    return body if isinstance(body, dict) else {}
+
+
 def handler(event, context):
     route = event.get("routeKey", "")
     job_id = (event.get("pathParameters") or {}).get("id")
     try:
         if route == "POST /scans":
-            raw = event.get("body") or "{}"
-            if event.get("isBase64Encoded"):
-                raw = base64.b64decode(raw).decode()
-            try:
-                body = json.loads(raw)
-            except json.JSONDecodeError:
-                raise ApiError(400, "The request body isn't JSON.") from None
-            return create_scan(body if isinstance(body, dict) else {})
+            return create_scan(json_body(event))
         if route == "POST /scans/{id}/start":
             return start_scan(job_id)
         if route == "GET /scans/{id}":
@@ -405,8 +499,9 @@ def handler(event, context):
         if route == "POST /scans/{id}/cancel":
             return cancel_scan(job_id)
         if route == "POST /scans/{id}/roblox":
-            deadline = time.time() + context.get_remaining_time_in_millis() / 1000 - 4
-            return export_roblox(job_id, deadline)
+            return export_roblox(job_id, json_body(event))
+        if route == "GET /roblox/config":
+            return roblox_config()
         return reply(404, {"message": "Not found."})
     except ApiError as e:
         return reply(e.status, {"message": e.message})

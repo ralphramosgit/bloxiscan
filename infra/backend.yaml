@@ -232,6 +232,13 @@ Resources:
       RouteKey: POST /scans/{id}/roblox
       Target: !Sub integrations/${ApiIntegration}
 
+  RouteRobloxConfig:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /roblox/config
+      Target: !Sub integrations/${ApiIntegration}
+
   ApiStage:
     Type: AWS::ApiGatewayV2::Stage
     Properties:

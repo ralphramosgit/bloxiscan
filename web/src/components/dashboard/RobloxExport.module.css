@@ -51,7 +51,8 @@
 .action {
   display: grid;
   justify-items: start;
-  gap: 2px;
-  margin-left: calc(-1 * var(--s-2));
+  gap: var(--s-2);
 }
-.action > p { margin-left: var(--s-2); }
+.action > p:empty { display: none; }
+/* secondary buttons carry their own padding: pull the row back so the words line up */
+.links { margin-left: calc(-1 * var(--s-2)); }

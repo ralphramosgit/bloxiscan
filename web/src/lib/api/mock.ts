@@ -110,6 +110,10 @@ export const mockApi: ScanApi = {
     if (job) job.cancelled = true;
   },
 
+  async robloxClientId() {
+    return null;
+  },
+
   async exportToRoblox() {
     throw new ApiError("Uploading to Roblox needs the scan backend.");
   },

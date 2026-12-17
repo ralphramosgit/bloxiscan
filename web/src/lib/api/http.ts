@@ -7,7 +7,9 @@
  *   POST /scans/:id/start        -> 202, queues the pipeline
  *   GET  /scans/:id              -> ScanJob (types.ts)
  *   POST /scans/:id/cancel       -> 204
- *   POST /scans/:id/roblox       -> RobloxUpload, via Roblox Open Cloud
+ *   GET  /roblox/config          -> { clientId }, null until the Roblox app is set up
+ *   POST /scans/:id/roblox       { code, codeVerifier } -> RobloxUpload, or 202 { uploadId } while
+ *                                Roblox works on it; then { uploadId } until it is done
  *
  * The frontend is a static export, so the API must allow CORS from its origin and the S3
  * bucket must allow PUT from it.
@@ -81,6 +83,24 @@ export function createHttpApi(base: string): ScanApi {
       await call(base, `/scans/${jobId}/cancel`, { method: "POST" });
     },
 
-    exportToRoblox: (jobId) => call<RobloxUpload>(base, `/scans/${jobId}/roblox`, { method: "POST" }),
+    async robloxClientId(signal) {
+      return (await call<{ clientId: string | null }>(base, "/roblox/config", { signal })).clientId;
+    },
+
+    async exportToRoblox(jobId, grant, signal) {
+      type Reply = ({ status: "done" } & RobloxUpload) | { status: "processing"; uploadId: string };
+      const send = (body: object) =>
+        call<Reply>(base, `/scans/${jobId}/roblox`, { method: "POST", body: JSON.stringify(body), signal });
+      const giveUp = Date.now() + 3 * 60_000;
+      let reply = await send(grant);
+      while (reply.status === "processing") {
+        if (Date.now() > giveUp) {
+          throw new ApiError("Roblox is taking longer than usual. Check your inventory in a few minutes before trying again.");
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        reply = await send({ uploadId: reply.uploadId });
+      }
+      return reply;
+    },
   };
 }

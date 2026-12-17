@@ -110,18 +110,39 @@ COLMAP_GPU=0 MASK_MODEL=~/models/isnet-general-use.onnx python backend/worker/ru
 
 The model is at https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx.
 
-## Upload to Roblox (optional)
+## Upload to Roblox Studio
 
-The **Upload to Roblox** button needs a Roblox Open Cloud API key with the Assets API
-(read and write) and the user ID that should own the models. Both are kept in SSM Parameter
-Store, which is free (Secrets Manager would cost $0.40 a month):
+**Upload to Roblox Studio** puts a finished model in the visitor's own Roblox inventory. They sign in
+on Roblox's page (OAuth 2.0 with PKCE) in a pop-up. The site gets a one-time code, and the API trades
+it for a 15-minute access token, uploads the GLB as a Model and drops the token. It asks for
+`openid`, `asset:read` and `asset:write`, and never sees a password.
+
+It needs a Roblox OAuth app, which only an ID-verified Roblox account can create:
+
+1. [Creator Dashboard → OAuth 2.0 Apps](https://create.roblox.com/dashboard/credentials?activeTab=OAuthTab) → **Create App**.
+2. Category **Creation & Productivity Tools**, scopes `openid`, `asset:read`, `asset:write`.
+3. Redirect URLs: `https://bloxiscan.vercel.app/roblox/callback/` and
+   `http://localhost:3000/roblox/callback/`, with the final slash. Add one for every other domain the
+   site runs on.
+4. Store the app's ID and secret in SSM Parameter Store (free). Paste this whole block; it asks for
+   both, and the secret stays off the screen and out of the shell history:
 
 ```bash
-aws ssm put-parameter --name /bloxiscan/roblox/api-key --type SecureString --value '<key>'
-aws ssm put-parameter --name /bloxiscan/roblox/creator-id --type String --value '<roblox user id>'
+(
+  printf 'Client ID: '; read -r RBX_ID
+  printf 'Secret (stays hidden): '; read -rs RBX_SECRET; echo
+  aws ssm put-parameter --region us-west-2 --overwrite --type String \
+    --name /bloxiscan/roblox/client-id --value "$RBX_ID"
+  aws ssm put-parameter --region us-west-2 --overwrite --type SecureString \
+    --name /bloxiscan/roblox/client-secret --value "$RBX_SECRET"
+)
 ```
 
-Until they exist, the button says the upload isn't set up and the GLB download still works.
+No redeploy is needed. Until both exist, the button is off and importing the file by hand still works.
+
+A new app is in private mode: at most 10 different people can use it. To open it to everyone, submit it
+for review on the same page. Roblox asks for a short demo video, a reason for each scope, and the URLs of
+a privacy policy and terms of service.
 
 ## Tearing it down
 

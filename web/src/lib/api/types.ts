@@ -86,10 +86,18 @@ export interface ScanResult {
   metrics: ScanMetrics;
 }
 
+/** What signing in with Roblox gives the site: a one-time code, and the secret half of its PKCE pair. */
+export interface RobloxGrant {
+  code: string;
+  codeVerifier: string;
+}
+
 export interface RobloxUpload {
   assetId: string;
   /** Creator Hub page for the asset. */
   url: string;
+  /** Roblox checks every upload: "Approved", "Reviewing" or "Rejected", when it says. */
+  moderation?: string | null;
 }
 
 export interface CreateScanArgs {
@@ -108,8 +116,10 @@ export interface ScanApi {
   createScan(args: CreateScanArgs): Promise<string>;
   getScan(jobId: string, signal?: AbortSignal): Promise<ScanJob>;
   cancelScan(jobId: string): Promise<void>;
-  /** Uploads the finished GLB to the user's Roblox inventory (Open Cloud). */
-  exportToRoblox(jobId: string): Promise<RobloxUpload>;
+  /** The Roblox app's public client ID, or null while the backend has none. */
+  robloxClientId(signal?: AbortSignal): Promise<string | null>;
+  /** Uploads the finished GLB to the signed-in visitor's Roblox inventory. */
+  exportToRoblox(jobId: string, grant: RobloxGrant, signal?: AbortSignal): Promise<RobloxUpload>;
 }
 
 export class ApiError extends Error {
