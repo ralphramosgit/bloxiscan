@@ -52,8 +52,9 @@ export async function signInWithRoblox(clientId: string, signal: AbortSignal): P
     code_challenge: base64url(new Uint8Array(digest)),
     code_challenge_method: "S256",
     state,
-    // on a shared computer, never upload to whoever signed in last
-    prompt: "select_account",
+    // on a shared computer, never upload to whoever signed in last; Roblox refuses a prompt
+    // that leaves out consent
+    prompt: "select_account consent",
   }).toString();
 
   return new Promise<RobloxGrant>((resolve, reject) => {
