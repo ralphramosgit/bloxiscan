@@ -2,11 +2,14 @@
 
 Implements the contract the frontend calls (web/src/lib/api/http.ts, web/README.md):
 
-    POST /scans               create a job, return a presigned S3 PUT for the video
-    POST /scans/{id}/start    check the upload, submit the AWS Batch job      -> 202
+    POST /scans               create a job, start the GPU machine, return a presigned S3 PUT
+    POST /scans/{id}/start    check the upload and hand it to the waiting job -> 202
     GET  /scans/{id}          the job: status, eight stages, result or error
     POST /scans/{id}/cancel   stop the Batch job                              -> 204
     POST /scans/{id}/roblox   upload the GLB to Roblox through Open Cloud
+
+The Batch job is submitted when the upload begins, not when it ends: the GPU machine takes
+a few minutes to start, and the upload covers part of that. The worker waits for /start.
 
 The Batch worker (backend/worker/run_scan.py) writes progress to the same
 DynamoDB item. Errors are {"message": ...}; the frontend shows that text.
@@ -124,6 +127,7 @@ def create_scan(body):
         ext = ".mov"
     key = f"uploads/{job_id}/video{ext}"
     now = int(time.time())
+    take_daily_slot()
     table.put_item(Item={
         "jobId": job_id, "status": "created", "createdAt": now, "updatedAt": now,
         "expiresAt": now + 30 * DAY, "fileName": file_name[:200], "contentType": content_type,
@@ -132,7 +136,42 @@ def create_scan(body):
     url = s3.generate_presigned_url(
         "put_object", Params={"Bucket": BUCKET, "Key": key, "ContentType": content_type},
         ExpiresIn=3600)
+    try:
+        table.update_item(Key={"jobId": job_id}, UpdateExpression="SET batchJobId = :b",
+                          ExpressionAttributeValues={":b": submit_worker(job_id)})
+    except ClientError as e:       # only a head start: /start submits the job if this didn't
+        print(f"early start failed: {e!r}")
     return reply(201, {"jobId": job_id, "uploadUrl": url, "uploadHeaders": {}})
+
+
+def submit_worker(job_id):
+    return batch.submit_job(
+        jobName=f"scan-{job_id[:12]}", jobQueue=JOB_QUEUE, jobDefinition=JOB_DEFINITION,
+        containerOverrides={"environment": [{"name": "JOB_ID", "value": job_id}]},
+        tags={"app": "bloxiscan", "scan": job_id},
+    )["jobId"]
+
+
+def worker_alive(batch_job_id):
+    jobs = batch.describe_jobs(jobs=[batch_job_id]).get("jobs") or []
+    return bool(jobs) and jobs[0]["status"] not in ("SUCCEEDED", "FAILED")
+
+
+def mark_queued(job_id, batch_job_id, early):
+    """created -> queued. With early, only if that job is still the one waiting for the video."""
+    values = {":q": "queued", ":b": batch_job_id, ":u": int(time.time()), ":c": "created",
+              ":st": json.dumps([{"id": s, "state": "waiting"} for s in STAGE_IDS])}
+    try:
+        table.update_item(
+            Key={"jobId": job_id},
+            UpdateExpression="SET #s = :q, batchJobId = :b, stages = :st, updatedAt = :u, queuedAt = :u",
+            ConditionExpression="#s = :c" + (" AND batchJobId = :b" if early else ""),
+            ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues=values)
+        return True
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
 
 
 def take_daily_slot():
@@ -164,28 +203,18 @@ def start_scan(job_id):
     if head["ContentLength"] > MAX_UPLOAD_BYTES:
         s3.delete_object(Bucket=BUCKET, Key=item["inputKey"])
         raise ApiError(413, f"The video is over {MAX_UPLOAD_BYTES // 2**20} MB.")
-    take_daily_slot()
-    job = batch.submit_job(
-        jobName=f"scan-{job_id[:12]}", jobQueue=JOB_QUEUE, jobDefinition=JOB_DEFINITION,
-        containerOverrides={"environment": [{"name": "JOB_ID", "value": job_id}]},
-        tags={"app": "bloxiscan", "scan": job_id},
-    )
-    stages = [{"id": s, "state": "waiting"} for s in STAGE_IDS]
-    table.update_item(
-        Key={"jobId": job_id},
-        UpdateExpression="SET #s = :q, batchJobId = :b, stages = :st, updatedAt = :u, queuedAt = :u",
-        ConditionExpression="#s = :c",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={":q": "queued", ":b": job["jobId"], ":st": json.dumps(stages),
-                                   ":u": int(time.time()), ":c": "created"},
-    )
+    # the job submitted with the upload is normally booting or waiting; if it gave up (a very slow
+    # upload) or died, submit another
+    early = item.get("batchJobId")
+    if not (early and worker_alive(early) and mark_queued(job_id, early, early=True)):
+        mark_queued(job_id, submit_worker(job_id), early=False)
     return reply(202, {"jobId": job_id, "status": "queued"})
 
 
 BATCH_WAITING = {
     "SUBMITTED": "Queued",
     "PENDING": "Queued",
-    "RUNNABLE": "Starting a GPU machine, about 3 to 6 minutes",
+    "RUNNABLE": "Starting a GPU machine, about 2 to 4 minutes",
     "STARTING": "Loading the scanner onto the GPU machine",
 }
 

@@ -18,8 +18,38 @@ Parameters:
     Description: public subnets in zones that offer every GPU type (infra/deploy.sh finds them)
   GpuInstanceTypes:
     Type: CommaDelimitedList
-    Default: g4dn.xlarge,g5.xlarge
-    Description: Batch picks the cheapest that fits; g4dn.xlarge (T4) is about half the price of g5.xlarge
+    Default: g6.2xlarge,g5.2xlarge
+    Description: >-
+      Batch picks the cheapest it can get. infra/deploy.sh sets this with ScanVcpus, by the account's
+      GPU quota: g6.4xlarge (16 vCPU, about $1.32/h) once it allows 16 vCPUs, else g6.2xlarge (8 vCPU,
+      $0.98/h). The g5 of the same size is the stand-in when AWS has no g6 free.
+  ScanVcpus:
+    Type: Number
+    Default: 8
+    AllowedValues: [8, 16]
+    Description: >-
+      vCPUs of the machines in GpuInstanceTypes. A scan takes the whole machine, and the queue never
+      runs more than this many, so one machine at a time
+  ScanMemoryMiB:
+    Type: Number
+    Default: 28000
+    Description: a little under the machine's memory (32 GiB with 8 vCPUs, 64 GiB with 16)
+  KeepWarmMinutes:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 180
+    Description: how long the GPU machine waits for another scan before it stops (Batch allows 20 or more)
+  MaxFrames:
+    Type: Number
+    Default: 130
+    Description: >-
+      Frames used per scan. 200 gives the most accurate shape; 130 keeps a one-minute video under a
+      minute on 8 vCPUs (infra/deploy.sh sets it with the machine)
+  SiftFeatures:
+    Type: Number
+    Default: 2048
+    Description: feature points per frame, with MaxFrames (4096 for the most accurate shape)
   MaxScansPerDay:
     Type: Number
     Default: 10
@@ -275,7 +305,9 @@ Resources:
                 Action: [dynamodb:GetItem, dynamodb:UpdateItem]
                 Resource: !GetAtt ScansTable.Arn
 
-  # Room for the ~11 GB worker image and the frames; billed only while the instance runs
+  # Room for the ~11 GB worker image and the frames; billed only while the instance runs.
+  # Unpacking that image is most of the start-up time, and gp3's default 125 MB/s is what
+  # limits it; 1000 MB/s adds about $0.05 per hour of running.
   GpuLaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
     Properties:
@@ -283,7 +315,7 @@ Resources:
       LaunchTemplateData:
         BlockDeviceMappings:
           - DeviceName: /dev/xvda
-            Ebs: {VolumeSize: 60, VolumeType: gp3, DeleteOnTermination: true, Encrypted: true}
+            Ebs: {VolumeSize: 60, VolumeType: gp3, Iops: 6000, Throughput: 1000, DeleteOnTermination: true, Encrypted: true}
         MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 2}
         TagSpecifications:
           - ResourceType: instance
@@ -291,8 +323,10 @@ Resources:
           - ResourceType: volume
             Tags: [{Key: app, Value: bloxiscan}]
 
-  # Scales to zero: no instance (and no cost) unless a scan is queued or running.
-  # MaxvCpus 4 = one g4dn.xlarge or g5.xlarge at a time, whatever is submitted.
+  # Scales to zero: no instance (and no cost) unless a scan is queued or running, or ended in
+  # the last KeepWarmMinutes. Without that wait, Batch stops the machine within a minute and the
+  # next scan spends 3 to 5 minutes starting another.
+  # MaxvCpus = one machine at a time, whatever is submitted.
   GpuComputeEnvironment:
     Type: AWS::Batch::ComputeEnvironment
     Properties:
@@ -303,7 +337,8 @@ Resources:
         AllocationStrategy: BEST_FIT_PROGRESSIVE
         MinvCpus: 0
         DesiredvCpus: 0
-        MaxvCpus: 4
+        MaxvCpus: !Ref ScanVcpus
+        ScalingPolicy: {MinScaleDownDelayMinutes: !Ref KeepWarmMinutes}
         InstanceTypes: !Ref GpuInstanceTypes
         Subnets: !Ref SubnetIds
         SecurityGroupIds: [!Ref BatchSecurityGroup]
@@ -344,12 +379,14 @@ Resources:
         JobRoleArn: !GetAtt JobRole.Arn
         Command: [python, /app/backend/worker/run_scan.py, --workdir, /tmp/scan]
         ResourceRequirements:
-          - {Type: VCPU, Value: "4"}
-          - {Type: MEMORY, Value: "14336"}
+          - {Type: VCPU, Value: !Ref ScanVcpus}
+          - {Type: MEMORY, Value: !Ref ScanMemoryMiB}
           - {Type: GPU, Value: "1"}
         Environment:
           - {Name: TABLE, Value: !Ref ScansTable}
           - {Name: BUCKET, Value: !Ref DataBucket}
+          - {Name: MAX_FRAMES, Value: !Ref MaxFrames}
+          - {Name: SIFT_FEATURES, Value: !Ref SiftFeatures}
           - {Name: AWS_DEFAULT_REGION, Value: !Ref AWS::Region}
         LogConfiguration:
           LogDriver: awslogs

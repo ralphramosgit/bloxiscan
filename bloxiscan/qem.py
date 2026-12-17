@@ -27,6 +27,7 @@ Safety checks added to the basic algorithm (also standard practice):
   shrink (Garland & Heckbert, section 5).
 """
 import heapq
+import math
 import time
 
 import numpy as np
@@ -156,16 +157,29 @@ def simplify(V, F, target_faces, area_weighted=True, boundary_weight=100.0,
     def is_boundary_vertex(v):
         return any(len(vf[v] & vf[w]) == 1 for w in neighbors(v))
 
+    pos3 = V.tolist()                      # the same positions as V, for single look-ups
+
+    def normal(u, v, w):
+        x1, y1, z1 = v[0] - u[0], v[1] - u[1], v[2] - u[2]
+        x2, y2, z2 = w[0] - u[0], w[1] - u[1], w[2] - u[2]
+        return y1 * z2 - z1 * y2, z1 * x2 - x1 * z2, x1 * y2 - y1 * x2
+
     def flips(ring, a, b, p):
-        tris = np.array([faces[f] for f in ring])
-        old = V[tris]
-        new = old.copy()
-        new[(tris == a) | (tris == b)] = p
-        n_old = np.cross(old[:, 1] - old[:, 0], old[:, 2] - old[:, 0])
-        n_new = np.cross(new[:, 1] - new[:, 0], new[:, 2] - new[:, 0])
-        dot = np.einsum("ij,ij->i", n_old, n_new)
-        mag = np.linalg.norm(n_old, axis=1) * np.linalg.norm(n_new, axis=1)
-        return bool(np.any(dot <= flip_cos * mag))
+        # a handful of triangles, tens of thousands of times: plain arithmetic is several
+        # times faster here than numpy, which spends longer on setup than on the maths
+        for f in ring:
+            i, j, k = faces[f]
+            n0, n1, n2 = normal(pos3[i], pos3[j], pos3[k])
+            m0, m1, m2 = normal(p if i == a or i == b else pos3[i],
+                                p if j == a or j == b else pos3[j],
+                                p if k == a or k == b else pos3[k])
+            dot = n0 * m0 + n1 * m1 + n2 * m2
+            if dot <= 0.0 and flip_cos >= 0.0:
+                return True
+            if flip_cos != 0.0 and dot <= flip_cos * math.sqrt(
+                    (n0 * n0 + n1 * n1 + n2 * n2) * (m0 * m0 + m1 * m1 + m2 * m2)):
+                return True
+        return False
 
     # initial priority queue over all unique edges
     edges = np.unique(np.sort(np.concatenate(
@@ -200,7 +214,7 @@ def simplify(V, F, target_faces, area_weighted=True, boundary_weight=100.0,
             stats["rejected_link"] += 1   # interior edge joining two borders
             continue
 
-        p = np.array([px, py, pz])
+        p = (px, py, pz)
         ring = (vf[a] | vf[b]) - shared
         if ring and flips(ring, a, b, p):
             stats["rejected_flip"] += 1
@@ -218,6 +232,7 @@ def simplify(V, F, target_faces, area_weighted=True, boundary_weight=100.0,
         vf[b] = set()
         v_alive[b] = False
         V[a] = p
+        pos3[a] = p
         Q[a] += Q[b]
         version[a] += 1
         version[b] += 1

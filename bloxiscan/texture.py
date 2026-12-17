@@ -21,6 +21,9 @@ into the frames that see it and coloured from them:
            the nearest seen texel in 3D; then each chart is padded by a few
            texels so filtering in the game engine does not bleed in black.
 """
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import cv2
 import numpy as np
 import open3d as o3d
@@ -37,9 +40,11 @@ def sample_bilinear(img, x, y):
     x0 = np.minimum(np.floor(x).astype(np.int64), w - 2)
     y0 = np.minimum(np.floor(y).astype(np.int64), h - 2)
     fx, fy = (x - x0)[:, None], (y - y0)[:, None]
-    I = img.astype(np.float32)
-    return ((1 - fx) * (1 - fy) * I[y0, x0] + fx * (1 - fy) * I[y0, x0 + 1]
-            + (1 - fx) * fy * I[y0 + 1, x0] + fx * fy * I[y0 + 1, x0 + 1])
+
+    def I(y, x):
+        return img[y, x].astype(np.float32)
+    return ((1 - fx) * (1 - fy) * I(y0, x0) + fx * (1 - fy) * I(y0, x0 + 1)
+            + (1 - fx) * fy * I(y0 + 1, x0) + fx * fy * I(y0 + 1, x0 + 1))
 
 
 def uv_layout(V, F, size):
@@ -131,12 +136,12 @@ def bake_texture(V, F, views, size=1024, power=4.0, pad=6):
     eps = 1e-3 * float(np.linalg.norm(np.ptp(V, axis=0)))
     vis = visible_faces(Vn, F_uv, centers, eps)              # same surface, xatlas order
 
-    acc = np.zeros((len(P3), 3))
-    wsum = np.zeros(len(P3))
-    for j, v in enumerate(views):
+    def sample_view(j):
+        """(texels, weights, colours) that frame j gives, or None."""
+        v = views[j]
         sel = np.nonzero(vis[f, j])[0]
         if len(sel) == 0:
-            continue
+            return None
         X = P3[sel] @ v["R"].T + v["t"]
         x = X @ v["K"].T
         u, w_ = x[:, 0] / x[:, 2], x[:, 1] / x[:, 2]           # COLMAP pixel coords
@@ -153,8 +158,21 @@ def bake_texture(V, F, views, size=1024, power=4.0, pad=6):
         cos = np.clip(np.einsum("ij,ij->i", N3[sel], view_dir), 0.0, 1.0)
         weight = cos ** power
         col = sample_bilinear(img, u - 0.5, w_ - 0.5)          # COLMAP centres are at +0.5
-        acc[sel] += weight[:, None] * col
-        wsum[sel] += weight
+        return sel, weight, weight[:, None] * col
+
+    acc = np.zeros((len(P3), 3))
+    wsum = np.zeros(len(P3))
+    workers = os.cpu_count() or 4
+    with ThreadPoolExecutor(workers) as pool:
+        # a few frames per core at a time, so memory stays small; added up in frame order,
+        # so the texture doesn't depend on which thread finishes first
+        for start in range(0, len(views), 2 * workers):
+            batch = range(start, min(start + 2 * workers, len(views)))
+            for got in pool.map(sample_view, batch):
+                if got is not None:
+                    sel, weight, col = got
+                    acc[sel] += col
+                    wsum[sel] += weight
 
     seen = wsum > 1e-6
     colors = np.zeros((len(P3), 3))

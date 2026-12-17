@@ -25,8 +25,13 @@ Limits: dents no outline reveals (concavities) stay filled in, and a flat top
 seen only from low angles gets a shallow cone on it (height about
 radius * tan(lowest camera elevation)).
 """
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 from scipy import ndimage
+
+BLOCK = 1 << 16      # voxels scored together: small enough to stay in the CPU cache
 
 
 def table_basis(up):
@@ -48,8 +53,19 @@ def carve_scores(points, views, floor=0.5, min_seen=3):
     A point with more 'outside' votes than (1 - floor) * len(views) can never
     score above `floor`, so it is dropped early and scores 0 (most of the box
     goes after a few views, which makes carving fast).
+    No point depends on another, so blocks of them are scored on every CPU core.
     """
-    X = np.c_[np.asarray(points, float), np.ones(len(points))]
+    points = np.asarray(points, float)
+    if len(points) <= BLOCK:
+        return _score_block(points, views, floor, min_seen)
+    blocks = [points[i:i + BLOCK] for i in range(0, len(points), BLOCK)]
+    with ThreadPoolExecutor(os.cpu_count() or 4) as pool:
+        return np.concatenate(list(pool.map(
+            lambda b: _score_block(b, views, floor, min_seen), blocks)))
+
+
+def _score_block(points, views, floor, min_seen):
+    X = np.c_[points, np.ones(len(points))]
     seen = np.zeros(len(X), np.int32)
     outside = np.zeros(len(X), np.int32)
     budget = (1.0 - floor) * len(views)

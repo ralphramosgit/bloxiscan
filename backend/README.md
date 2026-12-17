@@ -6,10 +6,10 @@ a scan runs, so an idle backend costs nothing but a few cents of storage.
 
 ```text
 browser ──POST /scans──▶ API Gateway (HTTP API) ─▶ Lambda backend/api/app.py ─▶ DynamoDB bloxiscan-scans
-   │  ◀── presigned PUT URL                                    │
-   └──PUT video──▶ S3 bloxiscan-data-<acct>/uploads/<id>/       │ POST /scans/<id>/start
-                                                                ▼
-                    AWS Batch queue bloxiscan-scans ─▶ g4dn.xlarge (or g5.xlarge), 0 when idle
+   │  ◀── presigned PUT URL                                    │ submits the job right away, so the
+   ├──PUT video──▶ S3 bloxiscan-data-<acct>/uploads/<id>/       │ machine boots during the upload
+   └──POST /scans/<id>/start (the job waits for this)           ▼
+                    AWS Batch queue bloxiscan-scans ─▶ g6.2xlarge (or g5.2xlarge), 0 when idle
                     image public.ecr.aws/n1b1q8v9/bloxiscan-worker (backend/Dockerfile)
                     backend/worker/run_scan.py: frames → COLMAP (CUDA) → masks → make_mesh.py
                                                                 │
@@ -52,11 +52,28 @@ That user and the GitHub role share one policy, `bloxiscan-deploy`. It reaches o
 `bloxiscan-*` resources, and every role it creates must carry the boundary
 `bloxiscan-role-boundary`, so neither can make itself an admin.
 
+## Speed
+
+A 67-second, 196-frame scan of a Hydro Flask on AWS (processing only, once the machine is up):
+
+| Setup | Time |
+|---|---|
+| Before: g4dn.xlarge, COLMAP `automatic_reconstructor --quality high` | 24 min |
+| `full` quality: g6.2xlarge, every frame, 4,096 features | 95 s |
+| `fast` quality: g6.2xlarge, about 130 frames, 2,048 features | 54 s |
+
+`infra/deploy.sh` picks the machine by the account's GPU quota: `fast` on 8 vCPUs, and `full` on a
+g6.4xlarge once the quota allows 16. Force either with `SCAN_QUALITY=full` or `SCAN_QUALITY=fast`.
+`fast` costs a little shape accuracy: about 1 mm on a 27 cm bottle.
+
+The first scan also waits for the machine to start, 3 to 5 minutes, part of it during the upload.
+The machine then stays on for 20 minutes (`KeepWarmMinutes`), so the next scans skip that wait.
+
 ## What it costs
 
 | Service | Cost |
 |---|---|
-| GPU (Batch, on-demand g4dn.xlarge ≈ $0.53/h) | ≈ $0.10–0.15 per scan (5 min to start the machine, ≈ 8 min to scan). $0 while idle. |
+| GPU (Batch, on-demand g6.2xlarge ≈ $0.98/h) | ≈ $0.40–0.45 for a scan on its own (3–5 min to start the machine, ≈ 1 min to scan, 20 min kept on for the next one), about $0.02 for each further scan in that time. $0 once it stops. |
 | Lambda, API Gateway, DynamoDB (on-demand) | Free tier at this volume |
 | S3 | Cents: videos are deleted after the scan (and after 2 days at most), GLBs after 30 days |
 | Site (Vercel Hobby) | $0 |
@@ -67,7 +84,8 @@ There is no NAT gateway, no load balancer, no always-on instance and no Secrets 
 which are the usual sources of a monthly bill. Guards against a public URL running up the GPU:
 
 - **`MaxScansPerDay`** (default 10) refuses further scans for the rest of the UTC day.
-- **The Batch compute environment** (`MaxvCpus: 4`) runs one GPU machine at a time.
+- **The Batch compute environment** (`MaxvCpus: 8`) runs one GPU machine at a time.
+- **A machine started for an upload that never finishes** stops itself after 10 minutes.
 - **Each job** stops after an hour.
 - **API Gateway throttling** is set to 10 requests/s.
 - **The account's $65 monthly budget alarm** catches anything else.

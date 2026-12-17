@@ -25,8 +25,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -142,11 +144,11 @@ class Record:
 
 
 # ------------------------------------------------------------------ processes
-def run(cmd, on_line=None, cwd=None):
+def run(cmd, on_line=None, cwd=None, env=None):
     """Run a command, stream its output to the log, return (code, last lines)."""
     print("$ " + " ".join(str(c) for c in cmd), flush=True)
     proc = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, bufsize=1, cwd=cwd, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+                            text=True, bufsize=1, cwd=cwd, env={**os.environ, "PYTHONUNBUFFERED": "1", **(env or {})})
     tail = []
     for line in proc.stdout:
         line = line.rstrip()
@@ -174,7 +176,8 @@ def num(s):
 def stage_frames(rec, video, work):
     rec.start("frames")
     images = work / "images"
-    code, tail = run([PY, REPO / "scripts/extract_frames.py", video, images, "--fps", "3"])
+    code, tail = run([PY, REPO / "scripts/extract_frames.py", video, images, "--fps", "3",
+                      "--max-frames", os.environ.get("MAX_FRAMES", "200")])
     m = next((re.search(r"(\d+) video frames, (\d+) sampled, (\d+) kept", t) for t in reversed(tail)
               if re.search(r"video frames", t)), None)
     if code != 0 or not m:
@@ -196,71 +199,189 @@ def analyze(model_dir):
             "error": get(r"Mean reprojection error:\s*([\d.]+)") or 0.0}
 
 
-def stage_cameras(rec, work, frames):
+def frame_pairs(names):
+    """Which frames to match: each with its neighbours in time, plus the links that close the loop.
+
+    The camera circles the object, so late frames see the same side as early ones. Without
+    matches between them the circle doesn't close and the cameras drift apart. Every 5th frame
+    is therefore matched with every other 5th frame, whichever lap each was filmed on.
+    (More neighbours than this cost time and didn't make the test scans any more accurate.)
+    """
+    n = len(names)
+    pairs = {(i, i + d) for d in (*range(1, 9), 11, 15) for i in range(n - d)}
+    sparse = range(0, n, 5)
+    pairs |= {(i, j) for i in sparse for j in sparse if i < j}
+    return [(names[i], names[j]) for i, j in sorted(pairs)]
+
+
+def best_model(folder):
+    """The reconstruction with the most frames placed, of those in folder/0, folder/1, ..."""
+    best, info = None, {"registered": 0, "points": 0, "error": 0.0}
+    for p in sorted(folder.glob("[0-9]*")):
+        if p.is_dir() and (i := analyze(p))["registered"] > info["registered"]:
+            best, info = p, i
+    return best, info
+
+
+def stage_cameras(rec, work, frames, start_masks):
+    """COLMAP: features and matches on the GPU, then every camera solved at once.
+
+    This used to be `colmap automatic_reconstructor --quality high`, which took 21 of the 30
+    minutes of a 196-frame scan. That preset estimates affine feature shapes, which COLMAP can
+    only do on the CPU, and adds cameras one by one with a bundle adjustment after each. Plain
+    SIFT runs on the GPU, and the global mapper places all the cameras together. The one-by-one
+    mapper is still here for a video the global one can't place.
+    """
     rec.start("cameras")
     kept = frames["kept"]
-    state = {"phase": 0.0}
-
-    def on_line(line):
-        if m := re.search(r"Processed file \[(\d+)/(\d+)\]", line):
-            rec.progress("cameras", 0.35 * int(m.group(1)) / int(m.group(2)))
-        elif m := re.search(r"Matching block \[(\d+)/(\d+)", line):
-            rec.progress("cameras", 0.35 + 0.15 * int(m.group(1)) / int(m.group(2)))
-        elif m := re.search(r"Registering image #\d+ \((\d+)\)", line):
-            state["phase"] = max(state["phase"], int(m.group(1)) / kept)
-            rec.progress("cameras", 0.5 + 0.45 * state["phase"])
-
     gpu = os.environ.get("COLMAP_GPU", "1")
-    code, tail = run(["colmap", "automatic_reconstructor", "--workspace_path", work,
-                      "--image_path", work / "images", "--data_type", "video",
-                      "--quality", "high", "--dense", "0", "--use_gpu", gpu], on_line)
-    models = sorted(p for p in (work / "sparse").glob("[0-9]*") if p.is_dir()) if (work / "sparse").exists() else []
-    if code != 0 and not models:
+    images, db = work / "images", work / "database.db"
+
+    def progress(pattern, lo, hi):
+        def on_line(line):
+            if m := re.search(pattern, line):
+                rec.progress("cameras", lo + (hi - lo) * int(m.group(1)) / int(m.group(2)))
+        return on_line
+
+    # one phone filmed every frame, so they share one lens model
+    code, tail = run(["colmap", "feature_extractor", "--database_path", db, "--image_path", images,
+                      "--ImageReader.single_camera", "1", "--FeatureExtraction.use_gpu", gpu,
+                      "--SiftExtraction.max_num_features", os.environ.get("SIFT_FEATURES", "4096")],
+                     progress(r"Processed file \[(\d+)/(\d+)\]", 0.0, 0.2))
+    if code != 0:
+        raise ScanFailed(f"COLMAP failed while finding features: {last_message(tail)}")
+
+    pairs = work / "pairs.txt"
+    pairs.write_text("".join(f"{a} {b}\n" for a, b in frame_pairs(sorted(p.name for p in images.iterdir()))))
+    code, tail = run(["colmap", "matches_importer", "--database_path", db, "--match_list_path", pairs,
+                      "--match_type", "pairs", "--FeatureMatching.use_gpu", gpu,
+                      # what COLMAP itself sets for the global mapper: fewer, stricter matches
+                      "--TwoViewGeometry.max_error", "1", "--TwoViewGeometry.min_num_inliers", "30",
+                      "--TwoViewGeometry.min_inlier_ratio", "0.25"],
+                     progress(r"block \[(\d+)/(\d+)", 0.2, 0.4))
+    if code != 0:
+        raise ScanFailed(f"COLMAP failed while matching frames: {last_message(tail)}")
+
+    start_masks()          # the GPU is free from here on
+    need = max(20, kept // 2)
+    steps = {"rotation averaging": 0.42, "global positioning": 0.45, "iterative bundle adjustment": 0.55,
+             "iterative retriangulation": 0.8}
+
+    def on_global(line):
+        for name, p in steps.items():
+            if f"Running {name}" in line:
+                rec.progress("cameras", p)
+
+    sparse = work / "sparse"
+    sparse.mkdir(exist_ok=True)
+    # 5,000 well-spread tracks fix the cameras as well as all 60,000 do (within 0.06 degrees on
+    # the Hydro Flask) in a quarter of the time; the other points are triangulated afterwards
+    run(["colmap", "global_mapper", "--database_path", db, "--image_path", images,
+         "--output_path", sparse, "--GlobalMapper.keep_max_num_tracks", "5000",
+         "--GlobalMapper.ba_num_iterations", "1", "--GlobalMapper.ba_ceres_max_num_iterations", "50"], on_global)
+    best, info = best_model(sparse)
+    if info["registered"] < max(need, int(0.8 * kept)):
+        print(f"The global mapper placed {info['registered']} of {kept} frames; "
+              "trying the one-by-one mapper", flush=True)
+
+        def on_mapper(line):
+            if m := re.search(r"Registering image #\d+ \((?:num_reg_frames=)?(\d+)\)", line):
+                rec.progress("cameras", 0.5 + 0.45 * int(m.group(1)) / kept)
+
+        slow = work / "sparse_incremental"
+        slow.mkdir(exist_ok=True)
+        run(["colmap", "mapper", "--database_path", db, "--image_path", images,
+             "--output_path", slow], on_mapper)
+        other, other_info = best_model(slow)
+        if other_info["registered"] > info["registered"]:
+            best, info = other, other_info
+    if best is None:
         raise ScanFailed("COLMAP couldn't place the cameras. Film a slower circle with the whole "
                          "object in view, then upload the new video.")
-    best, info = None, {"registered": 0}
-    for p in models:
-        i = analyze(p)
-        if i["registered"] > info["registered"]:
-            best, info = p, i
-    need = max(20, kept // 2)
-    if best is None or info["registered"] < need:
+    if info["registered"] < need:
         raise ScanFailed(f"COLMAP placed {info['registered']} of {kept} frames, too few to build a "
                          "shape. Film a slower circle with the whole object in view, then upload "
                          "the new video.")
 
     dense = work / "dense/0"
     (dense / "sparse_txt").mkdir(parents=True, exist_ok=True)
-    for cmd in (["colmap", "image_undistorter", "--image_path", work / "images",
-                 "--input_path", best, "--output_path", dense],
-                ["colmap", "model_converter", "--input_path", dense / "sparse",
-                 "--output_path", dense / "sparse_txt", "--output_type", "TXT"],
-                ["colmap", "model_converter", "--input_path", dense / "sparse",
-                 "--output_path", work / "points.ply", "--output_type", "PLY"]):
-        code, tail = run(cmd)
-        if code != 0:
-            raise ScanFailed(f"COLMAP failed while preparing the frames: {last_message(tail)}")
+    (work / "sparse_txt").mkdir(exist_ok=True)
+    code, tail = run(["colmap", "image_undistorter", "--image_path", images,
+                      "--input_path", best, "--output_path", dense])
+    if code != 0:
+        raise ScanFailed(f"COLMAP failed while preparing the frames: {last_message(tail)}")
+    with ThreadPoolExecutor(3) as pool:
+        for code, tail in pool.map(run, [
+                ["colmap", "model_converter", "--input_path", src, "--output_path", dst, "--output_type", kind]
+                for src, dst, kind in ((best, work / "sparse_txt", "TXT"),
+                                       (dense / "sparse", dense / "sparse_txt", "TXT"),
+                                       (dense / "sparse", work / "points.ply", "PLY"))]):
+            if code != 0:
+                raise ScanFailed(f"COLMAP failed while preparing the frames: {last_message(tail)}")
     rec.done("cameras", f"{info['registered']} of {kept} frames placed, {info['points']:,} points")
     return {"registered": info["registered"], "total": kept, "points": info["points"],
             "reprojectionErrorPx": round(info["error"], 3)}
 
 
-def stage_masks(rec, work, registered):
+def shape_frames(names, most=100):
+    """The frames that give the shape and the colours: evenly spread, about `most` of a long scan.
+
+    The cameras need every frame to come out accurate, but their outlines repeat each other: on
+    the Hydro Flask, carving with 98 of 196 gives the same shape in half the time.
+    """
+    return names[::max(1, round(len(names) / most))]
+
+
+class MasksAhead:
+    """make_masks.py on the original frames, run while COLMAP solves the cameras.
+
+    The network needs the GPU and the solver only the CPU, so they overlap almost for free.
+    (Finding and matching features needs the GPU too: overlapping with that slows both.)
+    Carving needs masks that match the undistorted frames; stage_masks bends them into place
+    once the cameras (and so the lens) are known.
+    """
+
+    def __init__(self, work):
+        self.raw = work / "masks_raw"
+        self.fraction = 0.0
+        self.result = None
+        model = os.environ.get("MASK_MODEL", str(REPO / "models/isnet-general-use.onnx"))
+        chosen = work / "images_shape"
+        chosen.mkdir()
+        for name in shape_frames(sorted(p.name for p in (work / "images").iterdir())):
+            os.link(work / "images" / name, chosen / name)
+        self.count = len(list(chosen.iterdir()))
+        cmd = [PY, REPO / "scripts/make_masks.py", chosen, self.raw, "--model", model,
+               "--workers", str(max(2, (os.cpu_count() or 4) // 2))]
+        self.thread = threading.Thread(target=self._run, args=(cmd,), daemon=True)
+        self.thread.start()
+
+    def _run(self, cmd):
+        def on_line(line):
+            if m := re.match(r"\s*(\d+)/(\d+)$", line):
+                self.fraction = int(m.group(1)) / int(m.group(2))
+        try:
+            self.result = run(cmd, on_line)
+        except OSError as e:
+            self.result = (1, [str(e)])
+
+
+def stage_masks(rec, work, ahead):
     rec.start("masks")
-    model = os.environ.get("MASK_MODEL", str(REPO / "models/isnet-general-use.onnx"))
-
-    def on_line(line):
-        if m := re.match(r"\s*(\d+)/(\d+)$", line):
-            rec.progress("masks", int(m.group(1)) / int(m.group(2)))
-
-    code, tail = run([PY, REPO / "scripts/make_masks.py", work / "dense/0/images", work / "masks",
-                      "--model", model], on_line)
+    while ahead.thread.is_alive():
+        rec.progress("masks", ahead.fraction)
+        ahead.thread.join(0.5)
+    code, tail = ahead.result
+    if code != 0 or not any("Wrote" in t for t in tail):
+        raise ScanFailed(f"Tracing the object's outline failed: {last_message(tail)}")
+    code, tail = run([PY, REPO / "scripts/undistort_masks.py", ahead.raw, work / "masks",
+                      "--raw", work / "sparse_txt", "--undistorted", work / "dense/0/sparse_txt"])
     m = next((re.search(r"Wrote (\d+) masks", t) for t in reversed(tail) if "Wrote" in t), None)
     if code != 0 or not m:
         raise ScanFailed(f"Tracing the object's outline failed: {last_message(tail)}")
     written = int(m.group(1))
-    if written < max(10, registered // 2):
-        raise ScanFailed(f"The object was found in only {written} of {registered} frames. Film it "
+    if written < max(10, ahead.count // 2):
+        raise ScanFailed(f"The object was found in only {written} of {ahead.count} frames. Film it "
                          "on a plain table with nothing else around it, then upload the new video.")
     rec.done("masks", f"{written} outlines traced")
     return written
@@ -326,7 +447,9 @@ def stage_mesh(rec, work, out, options):
             rec.done("texture", f"{m.group(1)} × {m.group(1)}, {m.group(2)}% of the surface seen")
             rec.start("export")
 
-    code, tail = run(args, on_line)
+    # make_mesh.py already uses every core with its own threads; without this, the matrix
+    # library starts as many again inside each of them and they all slow each other down
+    code, tail = run(args, on_line, env={"OPENBLAS_NUM_THREADS": "1"})
     if code != 0 or not (out / "model.glb").exists():
         raise ScanFailed(friendly(last_message(tail)))
     with open(out / "stats.json") as f:
@@ -368,13 +491,47 @@ def human_bytes(n):
 
 
 # ----------------------------------------------------------------------- main
+def wait_for_upload(table, job_id, minutes=10):
+    """The API starts this job when the upload begins, so the machine boots meanwhile.
+
+    Returns the job item once the API has marked the video as uploaded ("queued"), or None if
+    the scan was cancelled or the upload took too long. On giving up, batchJobId is removed in
+    the same write that checks the status, so the API knows to start a new job.
+    """
+    from botocore.exceptions import ClientError
+    end = time.time() + 60 * minutes
+    while True:
+        item = table.get_item(Key={"jobId": job_id}, ConsistentRead=True).get("Item")
+        if not item:
+            sys.exit(f"No job {job_id}")
+        if item["status"] == "queued":
+            return item
+        if item["status"] != "created":
+            print(f"Nothing to do: the scan is {item['status']}", flush=True)
+            return None
+        if time.time() > end:
+            try:
+                table.update_item(Key={"jobId": job_id}, UpdateExpression="REMOVE batchJobId",
+                                  ConditionExpression="#s = :c",
+                                  ExpressionAttributeNames={"#s": "status"},
+                                  ExpressionAttributeValues={":c": "created"})
+                print("The upload didn't finish in time; stopping the machine", flush=True)
+                return None
+            except ClientError as e:
+                if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    raise
+                continue           # it was marked as uploaded just now
+        time.sleep(1)
+
+
 def process(rec, video, work, options, upload):
     """The whole pipeline. upload(path, name) stores the GLB, returns its S3 key."""
     out = work / "out"
     out.mkdir(parents=True, exist_ok=True)
     frames = stage_frames(rec, video, work)
-    cameras = stage_cameras(rec, work, frames)
-    stage_masks(rec, work, cameras["registered"])
+    masks = []
+    cameras = stage_cameras(rec, work, frames, lambda: masks.append(MasksAhead(work)))
+    stage_masks(rec, work, masks[0])
     stats = stage_mesh(rec, work, out, options)
     glb = out / "model.glb"
     size = glb.stat().st_size
@@ -408,11 +565,8 @@ def main():
         job_id, bucket = os.environ["JOB_ID"], os.environ["BUCKET"]
         table = boto3.resource("dynamodb").Table(os.environ["TABLE"])
         s3 = boto3.client("s3")
-        item = table.get_item(Key={"jobId": job_id}).get("Item")
-        if not item:
-            sys.exit(f"No job {job_id}")
-        if item["status"] == "cancelled":
-            print("Cancelled before it started")
+        item = wait_for_upload(table, job_id)
+        if item is None:
             return
         rec = Record(job_id, table)
         options = json.loads(item["options"])
