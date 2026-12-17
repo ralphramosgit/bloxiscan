@@ -85,9 +85,9 @@ The machine then stays on for 20 minutes (`KeepWarmMinutes`), so the next scans 
 There is no NAT gateway, no load balancer, no always-on instance and no Secrets Manager secret,
 which are the usual sources of a monthly bill. Guards against a public URL running up the GPU:
 
-- **`MaxScansPerDay`** (30) refuses further scans for the rest of the UTC day, which starts at 2 PM in
+- **`MaxScansPerDay`** (50) refuses further scans for the rest of the UTC day, which starts at 2 PM in
   Hawaii. Every upload that starts counts, also one that fails or is cancelled. Change it with
-  `MAX_SCANS_PER_DAY=50 infra/deploy.sh`, or clear today's count:
+  `MAX_SCANS_PER_DAY=80 infra/deploy.sh`, or clear today's count:
   `aws dynamodb delete-item --table-name bloxiscan-scans --key "{\"jobId\":{\"S\":\"quota-$(date -u +%F)\"}}"`
 - **The Batch compute environment** (`MaxvCpus: 8`) runs one GPU machine at a time.
 - **A machine started for an upload that never finishes** stops itself after 10 minutes.

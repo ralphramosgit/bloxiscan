@@ -52,7 +52,7 @@ Parameters:
     Description: feature points per frame, with MaxFrames (4096 for the most accurate shape)
   MaxScansPerDay:
     Type: Number
-    Default: 30
+    Default: 50
     Description: >-
       GPU jobs allowed per UTC day (it starts at 2 PM in Hawaii), the cap on what a public URL can
       cost. Set by infra/deploy.sh: an existing stack keeps its old value when only the default changes
