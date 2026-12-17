@@ -1,13 +1,16 @@
 """The AWS worker's own logic (backend/worker/run_scan.py) and the lens correction for masks."""
 import sys
+import zipfile
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "backend/worker"), str(ROOT / "scripts")]
 import run_scan  # noqa: E402
 from bloxiscan.colmap_io import Camera  # noqa: E402
+from bloxiscan.score import footprint, hold_back  # noqa: E402
 from undistort_masks import lens_maps  # noqa: E402
 
 
@@ -46,3 +49,44 @@ def test_shape_frames_are_spread_over_the_whole_video():
     some = run_scan.shape_frames(names)
     assert some[0] == "0" and int(some[-1]) >= 194 and len(some) == 98
     assert run_scan.shape_frames(names[:123]) == names[:123]      # none to spare
+
+
+def test_held_back_outlines_leave_enough_to_carve_with():
+    names = [f"frame_{i:06d}.png" for i in range(100)]
+    held = hold_back(names)
+    assert 10 <= len(held) <= 14 and set(held) < set(names)
+    assert hold_back(names[:15]) == []           # too few outlines: use them all
+
+
+def test_footprint_ignores_which_way_the_model_faces():
+    box = np.array([[x, y, z] for x in (0, 0.08) for y in (0, 0.1) for z in (0, 0.12)])
+    a = np.deg2rad(33)
+    turn = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    assert np.allclose(footprint(box @ turn), [0.08, 0.12], atol=1e-6)
+
+
+def test_a_scan_that_failed_early_still_gets_its_zip(tmp_path):
+    """Only frames on disk, as when COLMAP can't place the cameras: no pictures, but no error either."""
+    (tmp_path / "images").mkdir()
+    for i in range(3):
+        cv2.imwrite(str(tmp_path / f"images/frame_{i:06d}.jpg"), np.full((120, 80, 3), 60 * i, np.uint8))
+    kept = {}
+    rec = run_scan.Record("local")
+    options = {"name": "mug", "scale": {"mode": "height", "heightM": 0.1}}
+    record = run_scan.save_record(rec, tmp_path, tmp_path / "out", tmp_path / "none.mov", options,
+                                  lambda p, name, kind: kept.update({name: p}), error="COLMAP couldn't place the cameras.")
+    assert record["steps"] == [] and record["zip"] == "mug_dataResults.zip" and "steps/thumb.jpg" in kept
+    with zipfile.ZipFile(kept["mug_dataResults.zip"]) as z:
+        names = z.namelist()
+        assert "mug_dataResults/01_sharp_frames/frames/frame_000002.jpg" in names
+        assert "Failed: COLMAP couldn't place the cameras." in z.read("mug_dataResults/data.csv").decode()
+
+
+def test_size_errors_compare_like_with_like():
+    """The ruler's width and depth can be typed in either order."""
+    metrics = {"frames": {"video": 9, "sampled": 4, "kept": 2}, "cameras": {"registered": 2, "total": 2, "points": 5, "reprojectionErrorPx": 1},
+               "trianglesBeforeSimplify": 9, "triangles": 5, "watertight": True, "sizeM": [0.1, 0.1, 0.1],
+               "footprintM": [0.082, 0.12], "texture": {"seenFraction": 0.8}}
+    options = {"name": "mug", "measured": {"widthM": 0.12, "depthM": 0.08}}
+    rows = dict(run_scan.data_rows(options, [], metrics))
+    assert rows["Width error"] == "+2.5%" and rows["Depth error"] == "+0.0%"

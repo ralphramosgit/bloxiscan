@@ -28,6 +28,13 @@ export const duration = (seconds: number) => clock(Math.round(seconds));
 /** [0.1559, 0.12, 0.1271] -> "15.6 × 12.0 × 12.7 cm", the unit held to its number */
 export const sizeCm = (m: readonly number[]) => `${m.map((v) => fixed(v * 100, 1)).join(" × ")}\u00a0cm`;
 
+/** Width, height, depth as a ruler measures them (see ScanMetrics.footprintM). */
+export const dimensions = (m: { sizeM: [number, number, number]; footprintM?: [number, number] }) =>
+  m.footprintM ? [m.footprintM[0], m.sizeM[1], m.footprintM[1]] : m.sizeM;
+
+/** 0.025 -> "+2.5%" */
+export const signedPercent = (f: number) => `${f < 0 ? "−" : "+"}${fixed(Math.abs(f) * 100, 1)}%`;
+
 export const sizeStuds = (m: readonly number[]) =>
   `${m.map((v) => fixed(v / METRES_PER_STUD, 2)).join(" × ")}\u00a0studs`;
 

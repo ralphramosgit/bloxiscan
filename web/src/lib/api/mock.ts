@@ -2,10 +2,10 @@
  * A backend stand-in that runs in the browser. It replays the plush toy scan (lib/example.ts)
  * on a short timeline, so every screen can be built and checked before the AWS backend exists.
  */
-import { EXAMPLE } from "../example";
+import { EXAMPLE, EXAMPLE_STEPS } from "../example";
 import { STAGES } from "../stages";
 import { ApiError } from "./types";
-import type { CreateScanArgs, ScanApi, ScanJob, ScanOptions, StageId, StageStatus } from "./types";
+import type { CreateScanArgs, ScanApi, ScanJob, ScanOptions, ScanSummary, StageId, StageStatus } from "./types";
 
 /** What each stage reports when it finishes, from the recorded run. */
 const DETAILS: Record<StageId, string> = {
@@ -79,6 +79,20 @@ function resultFor(options: ScanOptions) {
   };
 }
 
+const SECONDS = Object.values(DURATIONS).reduce((a, b) => a + b, 0) / 1000;
+
+/** A finished scan's row in the results table. */
+const summaryFor = (id: string, name: string, createdAt: number, options?: ScanOptions): ScanSummary => ({
+  id,
+  name,
+  status: "done",
+  createdAt,
+  seconds: SECONDS,
+  metrics: EXAMPLE.metrics,
+  measured: options?.measured,
+  thumbUrl: "/example/steps/thumb.jpg",
+});
+
 export const mockApi: ScanApi = {
   mode: "mock",
   pollMs: 400,
@@ -98,16 +112,51 @@ export const mockApi: ScanApi = {
 
   async getScan(jobId) {
     const job = jobs.get(jobId);
-    if (!job) throw new ApiError("Scan not found", 404);
+    if (!job) {
+      // a folder opened from the Results page
+      const scan = (await this.listScans()).scans.find((s) => s.id === jobId);
+      if (!scan) throw new ApiError("Scan not found", 404);
+      const stages = stagesAt(scan.metrics ? Infinity : DURATIONS.frames + 1000, "masks").stages;
+      if (scan.error) return { id: jobId, status: "failed", stages, error: scan.error, scan, steps: EXAMPLE_STEPS.slice(0, 5) };
+      const result = { name: scan.name, glbUrl: EXAMPLE.glb.url, glbBytes: EXAMPLE.glb.bytes, metrics: EXAMPLE.metrics };
+      return { id: jobId, status: "done", stages, result, scan, steps: EXAMPLE_STEPS };
+    }
     const { stages, finished } = stagesAt(Date.now() - job.startedAt);
     if (job.cancelled) return { id: jobId, status: "cancelled", stages };
     if (!finished) return { id: jobId, status: "processing", stages };
-    return { id: jobId, status: "done", stages, result: resultFor(job.options) };
+    const result = resultFor(job.options);
+    const scan = summaryFor(jobId, result.name, Math.floor(job.startedAt / 1000), job.options);
+    return { id: jobId, status: "done", stages, result, scan, steps: EXAMPLE_STEPS };
   },
 
   async cancelScan(jobId) {
     const job = jobs.get(jobId);
     if (job) job.cancelled = true;
+  },
+
+  async listScans() {
+    const now = Math.floor(Date.now() / 1000);
+    const ran = [...jobs].filter(([, j]) => !j.cancelled && stagesAt(Date.now() - j.startedAt).finished);
+    return {
+      scans: [
+        summaryFor("mock-example-1", EXAMPLE.name, now - 90_000),
+        summaryFor("mock-example-2", EXAMPLE.name, now - 7200),
+        {
+          id: "mock-example-failed",
+          name: "example_failed_scan",
+          status: "failed",
+          createdAt: now - 3600,
+          seconds: 41.2,
+          error: {
+            stage: "masks",
+            message:
+              "The object was found in only 31 of 98 frames. Film it on a plain table with nothing else around it, then upload the new video.",
+          },
+        },
+        ...ran.map(([id, j]) => summaryFor(id, resultFor(j.options).name, Math.floor(j.startedAt / 1000), j.options)),
+      ],
+      today: { used: 2, limit: 30, resetsAt: now + 6 * 3600 },
+    };
   },
 
   async robloxClientId() {
@@ -125,7 +174,8 @@ export const mockApi: ScanApi = {
  */
 export function previewJob(kind: "processing" | "done" | "failed", options: ScanOptions): ScanJob {
   if (kind === "done") {
-    return { id: "preview", status: "done", stages: stagesAt(Infinity).stages, result: resultFor(options) };
+    const scan = summaryFor("mock-example-2", options.name, Math.floor(Date.now() / 1000), options);
+    return { id: "mock-example-2", status: "done", stages: stagesAt(Infinity).stages, result: resultFor(options), scan };
   }
   if (kind === "failed") {
     return {

@@ -17,7 +17,7 @@ export const STAGES: readonly StageInfo[] = [
   { id: "mesh", label: "Carving the shape", source: "bloxiscan/carve.py, Poisson reconstruction" },
   { id: "simplify", label: "Reducing to the triangle limit", source: "bloxiscan/qem.py, bloxiscan/meshops.py" },
   { id: "texture", label: "Painting the texture", source: "bloxiscan/texture.py" },
-  { id: "export", label: "Writing the GLB", source: "scripts/make_mesh.py" },
+  { id: "export", label: "Saving the model and pictures", source: "scripts/make_mesh.py, bloxiscan/steps.py" },
 ];
 
 export const stageLabel = (id: StageId) => STAGES.find((s) => s.id === id)?.label ?? id;

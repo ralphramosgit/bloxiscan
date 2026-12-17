@@ -86,5 +86,5 @@
   .logo span { display: none; }
   .logo { min-width: 44px; }
   .nav { gap: var(--s-4); }
-  .status { font-size: 12px; }
+  .status { display: none; }
 }

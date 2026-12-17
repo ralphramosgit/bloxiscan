@@ -14,6 +14,9 @@ export function SiteFooter() {
           <Link className="link" href="/">
             Scan
           </Link>
+          <Link className="link" href="/results/">
+            Results
+          </Link>
           <Link className="link" href="/how-it-works/">
             How it works
           </Link>

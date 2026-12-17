@@ -201,6 +201,7 @@ def main():
         keep = np.linalg.norm(pts - center, axis=1) < radius
         pts, nrm = pts[keep], nrm[keep]
         print(f"Kept {keep.sum():,} points near the orbit center (radius {radius:.3f})")
+        log["orbit"] = {"center": center.tolist(), "radius": float(radius), "up": np.asarray(up_hint).tolist()}
 
     if a.crop:
         lo, hi = np.array(a.crop[:3]), np.array(a.crop[3:])
@@ -227,7 +228,8 @@ def main():
             print("  warning: no clear table plane found; check the result")
         pts, nrm = pts[above], nrm[above]
         plane = (n, d)
-        log["plane"] = {"normal": n.tolist(), "d": d, "inlier_fraction": float(frac)}
+        log["plane"] = {"normal": n.tolist(), "d": d, "inlier_fraction": float(frac),
+                        "band": float(a.plane_thresh * size)}
 
     iso = None
     if center is not None and plane is not None and not a.no_isolate:
@@ -237,6 +239,7 @@ def main():
         if iso:
             print(f"Object cut-out: {len(pts):,} points inside a cylinder of radius "
                   f"{iso['radius']:.3f} around the object's axis")
+            log["cylinder"] = {"axis": iso["axis"].tolist(), "radius": iso["radius"], "top": iso["top"]}
 
     carved = False
     if a.masks:

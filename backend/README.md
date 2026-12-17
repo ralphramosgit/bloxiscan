@@ -14,7 +14,8 @@ browser ──POST /scans──▶ API Gateway (HTTP API) ─▶ Lambda backend/
                     backend/worker/run_scan.py: frames → COLMAP (CUDA) → masks → make_mesh.py
                                                                 │
    GET /scans/<id> every 2 s ◀── stages in DynamoDB ◀───────────┤
-   glbUrl (presigned GET) ◀────── S3 results/<id>/<name>.glb ◀──┘
+   glbUrl (presigned GET) ◀────── S3 results/<id>/<name>.glb ◀──┤
+   Results page (GET /scans) ◀─── steps/*.jpg, <name>_dataResults.zip ◀┘
 ```
 
 | Piece | Where |
@@ -22,6 +23,7 @@ browser ──POST /scans──▶ API Gateway (HTTP API) ─▶ Lambda backend/
 | API (the contract in `web/README.md`) | `backend/api/app.py` |
 | GPU job | `backend/worker/run_scan.py`, image from `backend/Dockerfile` |
 | Masks on Linux | `scripts/make_masks.py`: IS-Net via ONNX Runtime, in place of `make_masks.swift`. On the plush toy and the conditioner bottle its masks match Apple Vision's at 97.5% IoU. |
+| Step pictures, scores and the zip | `bloxiscan/steps.py` and `bloxiscan/score.py`, called at the end of every scan, also one that fails. They add a few seconds. |
 | AWS resources | `infra/backend.yaml` (stack `bloxiscan-backend`) |
 | IAM user, deploy role, permissions | `infra/bootstrap.yaml` (stack `bloxiscan-bootstrap`, deployed once as an admin) |
 | CI/CD | `.github/workflows/deploy.yml` |
@@ -75,7 +77,7 @@ The machine then stays on for 20 minutes (`KeepWarmMinutes`), so the next scans 
 |---|---|
 | GPU (Batch, on-demand g6.2xlarge ≈ $0.98/h) | ≈ $0.40–0.45 for a scan on its own (3–5 min to start the machine, ≈ 1 min to scan, 20 min kept on for the next one), about $0.02 for each further scan in that time. $0 once it stops. |
 | Lambda, API Gateway, DynamoDB (on-demand) | Free tier at this volume |
-| S3 | Cents: videos are deleted after the scan (and after 2 days at most), GLBs after 30 days |
+| S3 | Cents: videos are deleted after the scan (and after 2 days at most), results after 180 days. A scan's pictures, frames, model and zip take about 35 MB together, about a cent a year. |
 | Site (Vercel Hobby) | $0 |
 | Worker image | $0: ECR Public stores up to 50 GB free, and pulls into AWS are free |
 | Logs | 14-day retention, well inside the free 5 GB |
@@ -83,12 +85,26 @@ The machine then stays on for 20 minutes (`KeepWarmMinutes`), so the next scans 
 There is no NAT gateway, no load balancer, no always-on instance and no Secrets Manager secret,
 which are the usual sources of a monthly bill. Guards against a public URL running up the GPU:
 
-- **`MaxScansPerDay`** (default 10) refuses further scans for the rest of the UTC day.
+- **`MaxScansPerDay`** (30) refuses further scans for the rest of the UTC day, which starts at 2 PM in
+  Hawaii. Every upload that starts counts, also one that fails or is cancelled. Change it with
+  `MAX_SCANS_PER_DAY=50 infra/deploy.sh`, or clear today's count:
+  `aws dynamodb delete-item --table-name bloxiscan-scans --key "{\"jobId\":{\"S\":\"quota-$(date -u +%F)\"}}"`
 - **The Batch compute environment** (`MaxvCpus: 8`) runs one GPU machine at a time.
 - **A machine started for an upload that never finishes** stops itself after 10 minutes.
 - **Each job** stops after an hour.
 - **API Gateway throttling** is set to 10 requests/s.
 - **The account's $65 monthly budget alarm** catches anything else.
+
+## What is public
+
+`GET /scans` lists every finished or failed scan with its numbers, pictures and zip, and the Results page
+shows it to anyone. To take a scan down, delete its record and its files (the ID is in its page's address):
+
+```bash
+ID=<scan id>
+aws dynamodb delete-item --table-name bloxiscan-scans --key "{\"jobId\":{\"S\":\"$ID\"}}"
+aws s3 rm "s3://bloxiscan-data-$(aws sts get-caller-identity --query Account --output text)/results/$ID/" --recursive
+```
 
 ## Running things
 

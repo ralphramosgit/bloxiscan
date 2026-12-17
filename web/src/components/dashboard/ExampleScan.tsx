@@ -1,6 +1,6 @@
 import { Download } from "lucide-react";
 import { EXAMPLE } from "@/lib/example";
-import { bytes, duration, fixed, int, percent, sizeCm } from "@/lib/format";
+import { bytes, dimensions, duration, fixed, int, percent, sizeCm } from "@/lib/format";
 import { ModelPreview } from "./ModelPreview";
 import styles from "./ExampleScan.module.css";
 
@@ -11,7 +11,7 @@ export function ExampleScan({ className = "" }: { className?: string }) {
     ["Video", `${duration(video.duration)}, ${video.width} × ${video.height}`],
     ["Frames kept", `${m.frames.kept} of ${m.frames.sampled}`],
     ["Triangles", int(m.triangles)],
-    ["Size", sizeCm(m.sizeM)],
+    ["Size", sizeCm(dimensions(m))],
     ["Texture", `${percent(m.texture.seenFraction)} of the surface seen`],
     ["Mesh build", `${fixed(m.meshSeconds, 1)} s`],
   ];

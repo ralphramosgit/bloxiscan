@@ -52,8 +52,10 @@ Parameters:
     Description: feature points per frame, with MaxFrames (4096 for the most accurate shape)
   MaxScansPerDay:
     Type: Number
-    Default: 10
-    Description: GPU jobs allowed per UTC day, the cap on what a public URL can cost
+    Default: 30
+    Description: >-
+      GPU jobs allowed per UTC day (it starts at 2 PM in Hawaii), the cap on what a public URL can
+      cost. Set by infra/deploy.sh: an existing stack keeps its old value when only the default changes
   SiteOrigins:
     Type: String
     Default: https://bloxiscan.vercel.app,https://bloxiscan-ralph-ramos-projects.vercel.app,http://localhost:3000
@@ -90,7 +92,7 @@ Resources:
           - Id: results
             Status: Enabled
             Prefix: results/
-            ExpirationInDays: 30
+            ExpirationInDays: 180 # KEEP_DAYS in backend/api/app.py; about 35 MB a scan, about a cent a year each
           - Id: unfinished-uploads
             Status: Enabled
             AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
@@ -100,8 +102,17 @@ Resources:
     Properties:
       TableName: bloxiscan-scans
       BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions: [{AttributeName: jobId, AttributeType: S}]
+      AttributeDefinitions:
+        - {AttributeName: jobId, AttributeType: S}
+        - {AttributeName: status, AttributeType: S}
+        - {AttributeName: createdAt, AttributeType: N}
       KeySchema: [{AttributeName: jobId, KeyType: HASH}]
+      GlobalSecondaryIndexes: # the Results page: finished scans by date
+        - IndexName: by-status
+          KeySchema:
+            - {AttributeName: status, KeyType: HASH}
+            - {AttributeName: createdAt, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
       TimeToLiveSpecification: {AttributeName: expiresAt, Enabled: true}
 
   WorkerLogs:
@@ -140,6 +151,9 @@ Resources:
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
                 Resource: !GetAtt ScansTable.Arn
               - Effect: Allow
+                Action: dynamodb:Query
+                Resource: !Sub "${ScansTable.Arn}/index/by-status"
+              - Effect: Allow
                 Action: [s3:PutObject, s3:GetObject, s3:DeleteObject]
                 Resource: !Sub "${DataBucket.Arn}/uploads/*"
               - Effect: Allow
@@ -168,7 +182,7 @@ Resources:
       Architectures: [arm64]
       Handler: app.handler
       Code: ../backend/api
-      MemorySize: 256
+      MemorySize: 512
       Timeout: 29
       Role: !GetAtt ApiRole.Arn
       Environment:
@@ -206,6 +220,12 @@ Resources:
     Properties:
       ApiId: !Ref HttpApi
       RouteKey: POST /scans
+      Target: !Sub integrations/${ApiIntegration}
+  RouteList:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /scans
       Target: !Sub integrations/${ApiIntegration}
   RouteStart:
     Type: AWS::ApiGatewayV2::Route

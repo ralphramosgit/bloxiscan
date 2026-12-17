@@ -5,6 +5,7 @@
  *                                -> { jobId, uploadUrl, uploadHeaders? }   uploadUrl: an S3 presigned PUT
  *   PUT  <uploadUrl>             the video bytes, straight to S3
  *   POST /scans/:id/start        -> 202, queues the pipeline
+ *   GET  /scans                  -> ScanList: finished and failed scans, for the Results page
  *   GET  /scans/:id              -> ScanJob (types.ts)
  *   POST /scans/:id/cancel       -> 204
  *   GET  /roblox/config          -> { clientId }, null until the Roblox app is set up
@@ -15,7 +16,7 @@
  * bucket must allow PUT from it.
  */
 import { ApiError } from "./types";
-import type { CreateScanArgs, RobloxUpload, ScanApi, ScanJob } from "./types";
+import type { CreateScanArgs, RobloxUpload, ScanApi, ScanJob, ScanList } from "./types";
 
 async function call<T>(base: string, path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${base}${path}`, {
@@ -82,6 +83,8 @@ export function createHttpApi(base: string): ScanApi {
     async cancelScan(jobId) {
       await call(base, `/scans/${jobId}/cancel`, { method: "POST" });
     },
+
+    listScans: (signal) => call<ScanList>(base, "/scans", { signal }),
 
     async robloxClientId(signal) {
       return (await call<{ clientId: string | null }>(base, "/roblox/config", { signal })).clientId;

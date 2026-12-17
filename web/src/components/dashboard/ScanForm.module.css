@@ -23,6 +23,12 @@
   gap: var(--s-2) var(--s-3);
 }
 .full { grid-column: 1 / -1; }
+.measured {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-2) var(--s-3);
+}
+.optional { color: var(--muted); font-weight: 400; }
 
 .meshRow {
   display: grid;
@@ -79,6 +85,7 @@
   color: var(--danger);
 }
 .status:empty { display: none; }
+.public { flex-basis: 100%; }
 
 @media (max-width: 639px) {
   .form { padding: var(--s-5); }

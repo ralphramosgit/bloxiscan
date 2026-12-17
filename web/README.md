@@ -51,6 +51,7 @@ The client is [src/lib/api/http.ts](src/lib/api/http.ts); every type is in
 | `POST /scans` | `{ name, fileName, contentType, bytes, options }` | `{ jobId, uploadUrl, uploadHeaders? }` |
 | `PUT <uploadUrl>` | the video file | 2xx |
 | `POST /scans/:id/start` | none | 202, queues the pipeline |
+| `GET /scans` | none | `ScanList`: finished and failed scans with their zip, and today's count |
 | `GET /scans/:id` | none | `ScanJob` |
 | `POST /scans/:id/cancel` | none | 204 |
 | `GET /roblox/config` | none | `{ clientId }`, null until the Roblox app is set up |
@@ -65,6 +66,8 @@ The client is [src/lib/api/http.ts](src/lib/api/http.ts); every type is in
   - `{ mode: "default", heightM }`: the user didn't know the size, so `heightM` is the
     frontend's default (0.15 m, `DEFAULT_HEIGHT_CM` in
     [src/lib/config.ts](src/lib/config.ts)). Scale the model to that height.
+  - `measured` is optional: `{ widthM, depthM }` from a ruler. It doesn't change the model; the
+    results table shows how far off the model is.
 - The page polls `GET /scans/:id` every 2 seconds until `status` is `done`, `failed` or
   `cancelled`.
   - `stages` lists the eight stage ids in order (`frames`, `cameras`, `masks`, `isolate`, `mesh`,
@@ -72,6 +75,8 @@ The client is [src/lib/api/http.ts](src/lib/api/http.ts); every type is in
     `seconds` and a one-line `detail`.
   - When the scan is done, `result` holds `glbUrl`, `glbBytes` and `metrics`. Their shape is
     `ScanMetrics`, filled from the pipeline's `stats.json`.
+  - When it is done or has failed, `scan` is its row in the results table and `steps` its before
+    and after pictures. A failed scan gets them a few seconds after its error.
   - When it fails, `error` holds `{ stage?, message }`. The message is shown to the user as written.
 - On any error response, send `{ "message": "..." }`. That text is what the user sees.
 
@@ -91,6 +96,10 @@ The client is [src/lib/api/http.ts](src/lib/api/http.ts); every type is in
 | Path | What |
 |---|---|
 | `src/app/page.tsx` | The dashboard page |
+| `src/app/results/` | The table of every scan and the object folders, from `GET /scans` |
+| `src/app/results/object/` | One scan's folder (`?id=`): model, numbers, step pictures, zip |
+| `src/lib/metrics.ts` | A scan's numbers with their labels |
+| `src/lib/record.ts` | The CSV's columns. The first ones match the Scans tab of `results/bloxiscan_results.xlsx` |
 | `src/app/how-it-works/` | Placeholder for the write-up on the pipeline |
 | `src/components/dashboard/` | Recording guide, example scan, form, progress, result, Roblox export |
 | `src/lib/api/` | API types, the HTTP client and the mock |

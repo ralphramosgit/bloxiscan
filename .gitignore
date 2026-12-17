@@ -1,7 +1,6 @@
 data/
 work/
 out/
-results/
 *.mov
 *.mp4
 # ...except the site's own example video

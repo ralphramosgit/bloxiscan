@@ -1,6 +1,7 @@
 "use client";
 
 import { ChevronDown } from "lucide-react";
+import Link from "next/link";
 import { useRef, useState, type FormEvent } from "react";
 import { Arrow } from "@/components/Glyphs";
 import type { ScanOptions } from "@/lib/api";
@@ -17,11 +18,12 @@ interface Props {
   onStart: (file: File, options: ScanOptions, scaleText: string) => void;
 }
 
-const FIELD_ORDER: (keyof DraftErrors)[] = ["file", "height", "markerSide", "triangles"];
+const FIELD_ORDER: (keyof DraftErrors)[] = ["file", "height", "markerSide", "measured", "triangles"];
 const FIELD_ID: Record<keyof DraftErrors, string> = {
   file: "video-file",
   height: "height",
   markerSide: "marker-side",
+  measured: "width",
   triangles: "triangles",
 };
 
@@ -189,6 +191,45 @@ export function ScanForm({ className = "", draft, onChange, onStart }: Props) {
           </div>
         )}
 
+        {draft.scaleMode !== "default" && (
+          <div className={styles.measured}>
+            {(
+              [
+                ["width", "Width"],
+                ["depth", "Depth"],
+              ] as const
+            ).map(([key, label]) => (
+              <div className="field" key={key}>
+                <label className="label" htmlFor={key}>
+                  {label}, {draft.heightUnit} <span className={styles.optional}>(optional)</span>
+                </label>
+                <input
+                  id={key}
+                  className="input"
+                  type="text"
+                  inputMode="decimal"
+                  value={draft[key]}
+                  onChange={(e) => {
+                    set(key, e.target.value);
+                    clearError("measured");
+                  }}
+                  aria-invalid={errors.measured ? true : undefined}
+                  aria-describedby={errors.measured ? "measured-error" : "measured-hint"}
+                />
+              </div>
+            ))}
+            {errors.measured ? (
+              <p className={`field-error ${styles.full}`} id="measured-error">
+                {errors.measured}
+              </p>
+            ) : (
+              <p className={`hint ${styles.full}`} id="measured-hint">
+                Only used to work out how far off the model is. Round object: write the diameter twice.
+              </p>
+            )}
+          </div>
+        )}
+
         {draft.scaleMode === "default" && (
           <p className={styles.note}>
             The model is scaled to {DEFAULT_HEIGHT_CM} cm tall. Resize it in Roblox Studio afterwards.
@@ -267,6 +308,13 @@ export function ScanForm({ className = "", draft, onChange, onStart }: Props) {
         </button>
         <p className={styles.status} role="status">
           {status}
+        </p>
+        <p className={`hint ${styles.public}`}>
+          Scans are public: the numbers, frames and pictures go on the{" "}
+          <Link className="link" href="/results/">
+            Results page
+          </Link>
+          , where anyone can download them.
         </p>
       </div>
     </form>

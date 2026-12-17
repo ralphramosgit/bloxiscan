@@ -4,7 +4,8 @@ Implements the contract the frontend calls (web/src/lib/api/http.ts, web/README.
 
     POST /scans               create a job, start the GPU machine, return a presigned S3 PUT
     POST /scans/{id}/start    check the upload and hand it to the waiting job -> 202
-    GET  /scans/{id}          the job: status, eight stages, result or error
+    GET  /scans               every finished or failed scan: numbers and zip, for the Results page
+    GET  /scans/{id}          the job: status, eight stages, result or error, step pictures
     POST /scans/{id}/cancel   stop the Batch job                              -> 204
     POST /scans/{id}/roblox   upload the GLB to the signed-in visitor's Roblox account
     GET  /roblox/config       the Roblox app's public client ID, for the sign-in page
@@ -21,8 +22,10 @@ MAX_UPLOAD_MB, and the Batch queue itself runs one GPU machine at a time.
 import base64
 import datetime as dt
 import json
+import math
 import os
 import re
+import struct
 import time
 import urllib.error
 import urllib.parse
@@ -38,12 +41,13 @@ TABLE = os.environ["TABLE"]
 BUCKET = os.environ["BUCKET"]
 JOB_QUEUE = os.environ["JOB_QUEUE"]
 JOB_DEFINITION = os.environ["JOB_DEFINITION"]
-MAX_SCANS_PER_DAY = int(os.environ.get("MAX_SCANS_PER_DAY", "10"))
+MAX_SCANS_PER_DAY = int(os.environ.get("MAX_SCANS_PER_DAY", "30"))
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "1024")) * 1024 * 1024
 ROBLOX_PARAMS = os.environ.get("ROBLOX_PARAM_PREFIX", "/bloxiscan/roblox")
 STAGE_IDS = ["frames", "cameras", "masks", "isolate", "mesh", "simplify", "texture", "export"]
 TERMINAL = {"done", "failed", "cancelled"}
 DAY = 86400
+KEEP_DAYS = 180          # a scan's record; its files in S3 expire with it (DataBucket in infra/backend.yaml)
 
 # Regional endpoint and SigV4, so presigned URLs work from the browser without redirects
 s3 = boto3.client("s3", region_name=REGION, endpoint_url=f"https://s3.{REGION}.amazonaws.com",
@@ -96,7 +100,11 @@ def validate_options(o):
     tex = o.get("textureSize", 1024)
     if tex not in (512, 1024):
         raise ApiError(400, "The texture size must be 512 or 1024.")
-    return {"name": clean_name(o.get("name")), "scale": scale, "triangleBudget": budget, "textureSize": tex}
+    out = {"name": clean_name(o.get("name")), "scale": scale, "triangleBudget": budget, "textureSize": tex}
+    if o.get("measured"):       # ruler sizes, only to check the finished model against
+        out["measured"] = {k: number(o["measured"].get(k), 0.005, 5, what) for k, what in
+                           (("widthM", "The width (m)"), ("depthM", "The depth (m)"))}
+    return out
 
 
 def get_job(job_id):
@@ -132,7 +140,7 @@ def create_scan(body):
     take_daily_slot()
     table.put_item(Item={
         "jobId": job_id, "status": "created", "createdAt": now, "updatedAt": now,
-        "expiresAt": now + 30 * DAY, "fileName": file_name[:200], "contentType": content_type,
+        "expiresAt": now + KEEP_DAYS * DAY, "fileName": file_name[:200], "contentType": content_type,
         "bytes": size, "options": json.dumps(options), "inputKey": key,
     })
     url = s3.generate_presigned_url(
@@ -176,12 +184,15 @@ def mark_queued(job_id, batch_job_id, early):
         raise
 
 
+def quota_key():
+    return {"jobId": f"quota-{dt.datetime.now(dt.timezone.utc):%Y-%m-%d}"}
+
+
 def take_daily_slot():
     """Count GPU jobs per UTC day; refuse past MAX_SCANS_PER_DAY."""
-    day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     try:
         table.update_item(
-            Key={"jobId": f"quota-{day}"},
+            Key=quota_key(),
             UpdateExpression="ADD #n :one SET expiresAt = :exp",
             ConditionExpression="attribute_not_exists(#n) OR #n < :max",
             ExpressionAttributeNames={"#n": "count"},
@@ -274,20 +285,137 @@ def job_view(item):
         "stages": json.loads(item.get("stages") or "[]") or [{"id": s, "state": "waiting"} for s in STAGE_IDS],
     }
     if status == "done" and item.get("result"):
-        r = json.loads(item["result"])
-        url = s3.generate_presigned_url(
-            "get_object",
-            Params={"Bucket": BUCKET, "Key": r["glbKey"], "ResponseContentType": "model/gltf-binary",
-                    "ResponseContentDisposition": f'attachment; filename="{r["name"]}.glb"'},
-            ExpiresIn=3600)
+        r = with_footprint(item)
+        url = signed(r["glbKey"], f"{r['name']}.glb", "model/gltf-binary")
         view["result"] = {"name": r["name"], "glbUrl": url, "glbBytes": r["glbBytes"], "metrics": r["metrics"]}
     if status == "failed" and item.get("error"):
         view["error"] = json.loads(item["error"])
+    if status in ("done", "failed"):
+        view["scan"], view["steps"] = summary(item), steps_of(item)
     return view
 
 
 def get_scan(job_id):
     return reply(200, job_view(reconcile(get_job(job_id))))
+
+
+# ----------------------------------------------------------------- results
+def glb_points(glb):
+    """The x, z coordinates (metres, seen from above) of a GLB's vertices."""
+    length = struct.unpack_from("<I", glb, 12)[0]
+    doc, start = json.loads(glb[20:20 + length]), 20 + length + 8
+    points = []
+    for mesh in doc["meshes"]:
+        for part in mesh["primitives"]:
+            acc = doc["accessors"][part["attributes"]["POSITION"]]
+            view = doc["bufferViews"][acc["bufferView"]]
+            at = start + view.get("byteOffset", 0) + acc.get("byteOffset", 0)
+            step = view.get("byteStride", 12)
+            points += [struct.unpack_from("<f4xf", glb, at + i * step) for i in range(acc["count"])]
+    return points
+
+
+def footprint(points):
+    """(width, depth) of the tightest rectangle around the points, width <= depth.
+
+    A model can face any way round, so its x and z sizes only match a ruler when the object is
+    round. The tightest rectangle has a side along an edge of the convex hull.
+    """
+    pts = sorted(set(points))
+
+    def half(seq):
+        out = []
+        for p in seq:
+            while len(out) > 1 and ((out[-1][0] - out[-2][0]) * (p[1] - out[-2][1])
+                                    - (out[-1][1] - out[-2][1]) * (p[0] - out[-2][0])) <= 0:
+                out.pop()
+            out.append(p)
+        return out[:-1]
+
+    hull = half(pts) + half(reversed(pts))
+    best = None
+    for (x0, z0), (x1, z1) in zip(hull, hull[1:] + hull[:1]):
+        d = math.hypot(x1 - x0, z1 - z0)
+        c, s = (x1 - x0) / d, (z1 - z0) / d
+        a = [x * c + z * s for x, z in hull]
+        b = [z * c - x * s for x, z in hull]
+        sides = sorted((max(a) - min(a), max(b) - min(b)))
+        if best is None or sides[0] * sides[1] < best[0] * best[1]:
+            best = sides
+    return [round(v, 4) for v in best]
+
+
+def with_footprint(item):
+    """The item's result, with metrics.footprintM worked out from the GLB the first time it's asked for."""
+    r = json.loads(item["result"])
+    if "footprintM" in r["metrics"]:
+        return r
+    try:
+        glb = s3.get_object(Bucket=BUCKET, Key=r["glbKey"])["Body"].read()
+        r["metrics"]["footprintM"] = footprint(glb_points(glb))
+        table.update_item(Key={"jobId": item["jobId"]}, UpdateExpression="SET #r = :r",
+                          ExpressionAttributeNames={"#r": "result"},
+                          ExpressionAttributeValues={":r": json.dumps(r)})
+    except Exception as e:  # noqa: BLE001 - a missing size must not hide the rest of the result
+        print(f"no footprint for {item['jobId']}: {e!r}")
+    return r
+
+
+def signed(key, file_name=None, kind=None):
+    """A link to a stored file that works for an hour. With file_name, it downloads under that name."""
+    params = {"Bucket": BUCKET, "Key": key}
+    if file_name:
+        params["ResponseContentDisposition"] = f'attachment; filename="{file_name}"'
+    if kind:
+        params["ResponseContentType"] = kind
+    return s3.generate_presigned_url("get_object", Params=params, ExpiresIn=3600)
+
+
+def summary(item):
+    """One row of the master table: the numbers, a small picture and the zip. All of it is public."""
+    options = json.loads(item["options"])
+    stages = json.loads(item.get("stages") or "[]")
+    record = json.loads(item.get("record") or "null")
+    base = f"results/{item['jobId']}/"
+    row = {
+        "id": item["jobId"], "name": options["name"], "status": item["status"],
+        "createdAt": int(item["createdAt"]),
+        "seconds": round(sum(s.get("seconds") or 0 for s in stages), 1),
+    }
+    if options.get("measured"):
+        row["measured"] = options["measured"]
+    if item["status"] == "done":
+        row["metrics"] = with_footprint(item)["metrics"]
+    elif item.get("error"):
+        row["error"] = json.loads(item["error"])
+    if record:
+        row["zip"] = {"url": signed(base + record["zip"], record["zip"]), "bytes": record["zipBytes"]}
+        if record.get("thumb"):
+            row["thumbUrl"] = signed(f"{base}steps/{record['thumb']}")
+    return row
+
+
+def steps_of(item):
+    """The step pictures of a finished or failed scan, in order."""
+    record = json.loads(item.get("record") or "null") or {"steps": []}
+    return [{"id": s["id"], "title": s["title"], "caption": s["caption"],
+             "url": signed(f"results/{item['jobId']}/steps/{s['file']}")} for s in record["steps"]]
+
+
+def list_scans():
+    """Finished and failed scans, oldest first, and today's count."""
+    rows = []
+    for status in ("done", "failed"):
+        rows += table.query(
+            IndexName="by-status", KeyConditionExpression="#s = :s", ScanIndexForward=False, Limit=100,
+            ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":s": status})["Items"]
+    rows.sort(key=lambda i: i["createdAt"])
+    now = dt.datetime.now(dt.timezone.utc)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0) + dt.timedelta(days=1)
+    used = table.get_item(Key=quota_key()).get("Item", {}).get("count", 0)
+    return reply(200, {"scans": [summary(i) for i in rows],
+                       "today": {"used": int(used), "limit": MAX_SCANS_PER_DAY,
+                                 "resetsAt": int(midnight.timestamp())}})
 
 
 def cancel_scan(job_id):
@@ -492,6 +620,8 @@ def handler(event, context):
     try:
         if route == "POST /scans":
             return create_scan(json_body(event))
+        if route == "GET /scans":
+            return list_scans()
         if route == "POST /scans/{id}/start":
             return start_scan(job_id)
         if route == "GET /scans/{id}":

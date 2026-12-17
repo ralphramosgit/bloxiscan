@@ -1,6 +1,7 @@
 "use client";
 
 import { Check, X } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Arrow } from "@/components/Glyphs";
 import type { StageStatus } from "@/lib/api";
@@ -116,10 +117,18 @@ export function ScanProgress({ className = "", phase, startedAt, onCancel, onRet
 
       <div className={styles.foot}>
         {phase.kind === "failed" ? (
-          <button type="button" className="btn btn--primary" onClick={onRetry}>
-            Choose another video
-            <Arrow />
-          </button>
+          <>
+            <button type="button" className="btn btn--primary" onClick={onRetry}>
+              Choose another video
+              <Arrow />
+            </button>
+            {phase.job && (
+              <Link className="btn btn--secondary" href={`/results/object/?id=${phase.job.id}`}>
+                See the steps it got through
+                <Arrow />
+              </Link>
+            )}
+          </>
         ) : (
           <button type="button" className="btn btn--secondary" onClick={onCancel}>
             Cancel scan

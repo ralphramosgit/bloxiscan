@@ -1,83 +1,38 @@
 "use client";
 
-import { Check, Copy, Download, FileJson } from "lucide-react";
+import { Download, FileJson, FolderDown } from "lucide-react";
+import Link from "next/link";
 import { useState } from "react";
+import { CopyRows } from "@/components/CopyRows";
 import { Arrow, RobloxMark } from "@/components/Glyphs";
-import type { ScanResult } from "@/lib/api";
-import { bytes, fixed, int, percent, sizeCm, sizeStuds } from "@/lib/format";
-import { recordCsv, recordJson } from "@/lib/record";
+import type { ScanJob, ScanResult } from "@/lib/api";
+import { bytes, dimensions, int, sizeCm } from "@/lib/format";
+import { metricList } from "@/lib/metrics";
+import { recordJson, saveFile } from "@/lib/record";
 import { RobloxExport } from "./RobloxExport";
 import styles from "./ResultPanel.module.css";
 
 interface Props {
   className?: string;
   result: ScanResult;
-  jobId: string;
+  job: ScanJob;
   onScanAnother: () => void;
 }
 
-function saveFile(name: string, text: string, type: string) {
-  const url = URL.createObjectURL(new Blob([text], { type }));
-  const a = Object.assign(document.createElement("a"), { href: url, download: name });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-export function ResultPanel({ className = "", result, jobId, onScanAnother }: Props) {
+export function ResultPanel({ className = "", result, job, onScanAnother }: Props) {
   const [exportOpen, setExportOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
   const m = result.metrics;
+  const size = dimensions(m);
   const file = `${result.name}.glb`;
 
-  const scaleFrom =
-    m.scale.mode === "marker"
-      ? `from a ${fixed(m.scale.referenceM * 100, 1)} cm marker`
-      : m.scale.mode === "height"
-        ? `from a ${fixed(m.scale.referenceM * 100, 1)} cm height`
-        : `default ${fixed(m.scale.referenceM * 100, 0)} cm height`;
-
-  const metrics: { label: string; value: string; sub?: string }[] = [
-    { label: "Triangles", value: int(m.triangles), sub: `from ${int(m.trianglesBeforeSimplify)}` },
-    {
-      label: "Watertight",
-      value: m.watertight ? "Yes" : "No",
-      sub: m.holesFilled ? `${m.holesFilled} holes filled` : "no holes filled",
-    },
-    { label: "Size", value: sizeCm(m.sizeM), sub: sizeStuds(m.sizeM) },
-    { label: "Scale factor", value: fixed(m.scale.factor, 4), sub: scaleFrom },
-    { label: "Texture", value: `${m.texture.size} px`, sub: `${percent(m.texture.seenFraction)} of the surface seen` },
-    { label: "Frames kept", value: `${int(m.frames.kept)} of ${int(m.frames.sampled)}`, sub: `${int(m.frames.video)} in the video` },
-    {
-      label: "Cameras placed",
-      value: `${int(m.cameras.registered)} of ${int(m.cameras.total)}`,
-      sub: `${int(m.cameras.points)} points`,
-    },
-    { label: "Reprojection error", value: `${fixed(m.cameras.reprojectionErrorPx, 2)} px`, sub: "mean over all points" },
-    ...(m.carve
-      ? [{ label: "Carve grid", value: m.carve.grid.join(" × "), sub: `${int(m.carve.voxels)} voxels kept` }]
-      : []),
-    { label: "Mesh build", value: `${fixed(m.meshSeconds, 1)} s`, sub: "point cloud to GLB" },
-  ];
-
-  async function copyCsv() {
-    const csv = recordCsv(result);
-    try {
-      await navigator.clipboard.writeText(csv);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      saveFile(`${result.name}-record.csv`, csv, "text/csv");
-    }
-  }
+  const metrics = metricList(m, job.scan?.measured);
 
   return (
     <section className={`panel ${styles.panel} ${className}`} aria-labelledby="result-h">
       <div className={styles.head}>
         <h2 id="result-h" tabIndex={-1}>{file}</h2>
         <p className={`${styles.summary} mono`}>
-          {int(m.triangles)} triangles · {sizeCm(m.sizeM)} · {bytes(result.glbBytes)}
+          {int(m.triangles)} triangles · {sizeCm(size)} · {bytes(result.glbBytes)}
         </p>
       </div>
 
@@ -98,7 +53,23 @@ export function ResultPanel({ className = "", result, jobId, onScanAnother }: Pr
         </button>
       </div>
 
-      {exportOpen && <RobloxExport id="roblox-export" jobId={jobId} fileName={file} />}
+      {job.scan?.zip && (
+        <div className={styles.folder}>
+          <p>Every step of this scan is saved, with pictures before and after.</p>
+          <div className={styles.folderActions}>
+            <Link className="btn btn--secondary" href={`/results/object/?id=${job.id}`}>
+              Open its folder
+              <Arrow />
+            </Link>
+            <a className="btn btn--secondary" href={job.scan.zip.url} download>
+              <FolderDown size={16} aria-hidden="true" />
+              Download all, {bytes(job.scan.zip.bytes)}
+            </a>
+          </div>
+        </div>
+      )}
+
+      {exportOpen && <RobloxExport id="roblox-export" jobId={job.id} fileName={file} />}
 
       <div className={styles.record}>
         <div className={styles.recordHead}>
@@ -112,13 +83,7 @@ export function ResultPanel({ className = "", result, jobId, onScanAnother }: Pr
               <FileJson size={16} aria-hidden="true" />
               Save JSON
             </button>
-            <button type="button" className="btn btn--secondary" onClick={copyCsv}>
-              {copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
-              {copied ? "Copied" : "Copy CSV row"}
-            </button>
-            <span className="visually-hidden" role="status">
-              {copied ? "CSV row copied to the clipboard." : ""}
-            </span>
+            {job.scan && <CopyRows scans={[job.scan]} label="Copy sheet row" />}
           </div>
         </div>
         <dl className={styles.metrics}>
@@ -137,6 +102,10 @@ export function ResultPanel({ className = "", result, jobId, onScanAnother }: Pr
           Scan another object
           <Arrow />
         </button>
+        <Link className="btn btn--secondary" href="/results/">
+          All results
+          <Arrow />
+        </Link>
       </div>
     </section>
   );

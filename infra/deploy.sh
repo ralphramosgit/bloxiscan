@@ -37,7 +37,8 @@ SUBNETS=$(aws ec2 describe-subnets --filters Name=vpc-id,Values="$VPC" Name=avai
 echo "VPC $VPC, zones $ZONES, subnets $SUBNETS"
 
 PARAMS=(VpcId="$VPC" SubnetIds="$SUBNETS" GpuInstanceTypes="$TYPES"
-  ScanVcpus="$SCAN_VCPUS" ScanMemoryMiB="$MEMORY" MaxFrames="$FRAMES" SiftFeatures="$FEATURES")
+  ScanVcpus="$SCAN_VCPUS" ScanMemoryMiB="$MEMORY" MaxFrames="$FRAMES" SiftFeatures="$FEATURES"
+  MaxScansPerDay="${MAX_SCANS_PER_DAY:-30}")
 if [[ -n "$IMAGE" ]]; then
   PARAMS+=(ImageUri="$IMAGE")
 elif ! aws cloudformation describe-stacks --stack-name "$STACK" >/dev/null 2>&1; then

@@ -8,6 +8,7 @@ import styles from "./SiteHeader.module.css";
 
 const NAV = [
   { href: "/", label: "Scan" },
+  { href: "/results/", label: "Results" },
   { href: "/how-it-works/", label: "How it works" },
 ];
 

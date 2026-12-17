@@ -6,10 +6,14 @@ scripts/make_masks.py in place of make_masks.swift, and reports each of the
 frontend's eight stages (web/src/lib/stages.ts) to the DynamoDB job item that
 the API serves at GET /scans/:id.
 
+Every scan also leaves a record (bloxiscan/steps.py): a before and after picture of each
+computer vision step, and <name>_dataResults.zip with the pictures, the frames, the outlines,
+the model and the numbers. A scan that fails leaves the pictures of the steps it got through.
+
 Environment (set by the Batch job definition and the API's submit_job):
     JOB_ID       the scan's id (DynamoDB key, S3 prefix)
     TABLE        DynamoDB table
-    BUCKET       S3 bucket: uploads/<id>/video.*  ->  results/<id>/<name>.glb
+    BUCKET       S3 bucket: uploads/<id>/video.*  ->  results/<id>/<name>.glb, the zip and steps/
     MASK_MODEL   isnet-general-use.onnx
     COLMAP_GPU   1 on the GPU box, 0 to run COLMAP on the CPU
 
@@ -33,6 +37,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PY = sys.executable
+sys.path.insert(0, str(REPO))
 STAGE_IDS = ["frames", "cameras", "masks", "isolate", "mesh", "simplify", "texture", "export"]
 
 
@@ -128,8 +133,14 @@ class Record:
         print(f"   {sid}: {detail or 'done'}", flush=True)
         self._write(force=True)
 
-    def finish(self, result):
-        self._write(force=True, status="done", result=json.dumps(result))
+    def finish(self, result, record=None):
+        extra = {"record": json.dumps(record)} if record else {}
+        self._write(force=True, status="done", result=json.dumps(result), **extra)
+
+    def keep(self, record):
+        """The pictures of a failed scan, stored after its error is already on screen."""
+        if record:
+            self._write(force=True, record=json.dumps(record))
 
     def fail(self, message):
         sid = self.current
@@ -405,6 +416,7 @@ def stage_mesh(rec, work, out, options):
             "--target", str(options["triangleBudget"]), "--texture-size", str(options["textureSize"])]
 
     rec.start("isolate")
+    hold_back_outlines(work)
     if scale["mode"] == "marker":
         code, tail = run([PY, REPO / "scripts/aruco_scale.py", "--model", work / "dense/0/sparse_txt",
                           "--images", work / "dense/0/images", "--length", str(scale["markerSideM"]),
@@ -456,6 +468,42 @@ def stage_mesh(rec, work, out, options):
         return json.load(f)
 
 
+def hold_back_outlines(work):
+    """Move every 8th outline aside: neither the shape nor the colours use it, so it can test both.
+
+    It costs nothing: on the plush toy and the conditioner bottle, 60 outlines carve the same
+    shape as 170 (results/settings_tests.csv).
+    """
+    from bloxiscan.score import hold_back
+    held = work / "masks_held"
+    held.mkdir(exist_ok=True)
+    for name in hold_back([p.name for p in (work / "masks").glob("*.png")]):
+        (work / "masks" / name).rename(held / name)
+
+
+def score_model(work, out, stats):
+    """Compare the model with the held-back frames -> {iou, outlineMm, psnrDb, frames}, or None.
+
+    Each is the median over those frames."""
+    import numpy as np
+    from bloxiscan import score
+    from bloxiscan.steps import Scan
+    scan = Scan(work, out, None, stats)
+    held = {p.stem for p in (work / "masks_held").glob("*.png")}
+    cams, ims = scan.model
+    ims = [im for im in ims if Path(im.name).stem in held]
+    if not ims:
+        return None
+    views = [(im, cams[im.camera_id], scan.mask(im)) for im in ims]
+    iou, edge = score.outline_scores(*scan.mesh("model.ply"), stats["model_to_cameras"], views)
+    tex, db = scan.textured(), []
+    for im, cam, mask in views:
+        pic, on = tex.textured(im, cam.K, cam.width, cam.height)
+        if (on & mask).any():
+            db.append(score.psnr(scan.photo(im), pic, on & mask))
+    return {"iou": round(iou, 4), "outlineMm": round(edge, 3), "psnrDb": round(float(np.median(db)), 2), "frames": len(ims)}
+
+
 def friendly(msg):
     for key, text in FRIENDLY:
         if key in msg:
@@ -481,6 +529,10 @@ def metrics_from(stats, frames, cameras, options):
         "cameras": cameras,
         "meshSeconds": stats["total_seconds"],
     }
+    if stats.get("footprint"):
+        m["footprintM"] = [round(v, 4) for v in stats["footprint"]]
+    if stats.get("score"):
+        m["score"] = stats["score"]
     if carve:
         m["carve"] = {"views": carve["views"], "grid": carve["grid"], "voxels": carve["voxels_kept"]}
     return m
@@ -524,8 +576,70 @@ def wait_for_upload(table, job_id, minutes=10):
         time.sleep(1)
 
 
-def process(rec, video, work, options, upload):
-    """The whole pipeline. upload(path, name) stores the GLB, returns its S3 key."""
+def measure(work, out, stats):
+    """Add the model's width and depth and its scores to stats.json. The scan stands without them."""
+    from bloxiscan.score import footprint
+    from bloxiscan.steps import Scan
+    try:
+        stats["footprint"] = footprint(Scan(work, out).mesh("model.ply")[0])
+        stats["score"] = score_model(work, out, stats)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+    (out / "stats.json").write_text(json.dumps(stats, indent=2))
+
+
+def data_rows(options, stages, metrics=None, error=None):
+    """The numbers of one scan as (label, value) rows, for data.csv and the README in the zip."""
+    cm = lambda v: f"{100 * v:.1f} cm"  # noqa: E731
+    rows = [("Object", options["name"]), ("Result", "Failed: " + error if error else "Done")]
+    if metrics:
+        m, fr, cam = metrics, metrics["frames"], metrics["cameras"]
+        w, d = m.get("footprintM") or (m["sizeM"][0], m["sizeM"][2])
+        rows += [("Frames in the video", fr["video"]), ("Frames sampled", fr["sampled"]), ("Frames kept", fr["kept"]),
+                 ("Cameras placed", f"{cam['registered']} of {cam['total']}"), ("3D points", cam["points"]),
+                 ("Reprojection error", f"{cam['reprojectionErrorPx']:.2f} px")]
+        if m.get("carve"):
+            rows += [("Outlines carved with", m["carve"]["views"]), ("Voxels kept", m["carve"]["voxels"])]
+        rows += [("Triangles before", m["trianglesBeforeSimplify"]), ("Triangles after", m["triangles"]),
+                 ("Watertight", "Yes" if m["watertight"] else "No"),
+                 ("Width x height x depth", f"{cm(w)} x {cm(m['sizeM'][1])} x {cm(d)}")]
+        if real := options.get("measured"):
+            short, long = sorted((real["widthM"], real["depthM"]))
+            rows += [("Measured width x depth", f"{cm(short)} x {cm(long)}"),
+                     ("Width error", f"{w / short - 1:+.1%}"), ("Depth error", f"{d / long - 1:+.1%}")]
+        if sc := m.get("score"):
+            rows += [("Outline overlap (IoU), held-back frames", f"{sc['iou']:.1%}"),
+                     ("Outline error, held-back frames", f"{sc['outlineMm']:.2f} mm"),
+                     ("Color match (PSNR), held-back frames", f"{sc['psnrDb']:.1f} dB")]
+        rows += [("Surface seen by the texture", f"{m['texture']['seenFraction']:.0%}")]
+    rows += [(f"Seconds: {x['id']}", x["seconds"]) for x in stages
+             if x.get("seconds") is not None and x["state"] != "running"]
+    return rows
+
+
+def save_record(rec, work, out, video, options, store, metrics=None, error=None):
+    """Draw the step pictures, zip everything and store both -> what the API needs to list them."""
+    from bloxiscan import steps as st
+    t0 = time.time()
+    try:
+        stats = st.load_stats(out)
+        steps = st.make_pictures(work, out, video, stats)
+        thumb = st.make_thumb(work, out, stats)
+        zip_name = f"{options['name']}_dataResults.zip"
+        size = st.make_zip(work / zip_name, options["name"], work, out, steps,
+                           data_rows(options, rec.stages, metrics, error))
+        files = [(work / "steps" / f, f"steps/{f}", "image/jpeg") for f in [x["file"] for x in steps] + [thumb] if f]
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda a: store(*a), [*files, (work / zip_name, zip_name, "application/zip")]))
+        print(f"Record: {len(steps)} step pictures, zip of {human_bytes(size)} ({time.time() - t0:.1f}s)", flush=True)
+        return {"steps": steps, "thumb": thumb, "zip": zip_name, "zipBytes": size}
+    except Exception:  # noqa: BLE001 - the model matters more than its pictures
+        traceback.print_exc()
+        return None
+
+
+def process(rec, video, work, options, store):
+    """The whole pipeline. store(path, name, type) keeps a file, returns its S3 key."""
     out = work / "out"
     out.mkdir(parents=True, exist_ok=True)
     frames = stage_frames(rec, video, work)
@@ -533,12 +647,16 @@ def process(rec, video, work, options, upload):
     cameras = stage_cameras(rec, work, frames, lambda: masks.append(MasksAhead(work)))
     stage_masks(rec, work, masks[0])
     stats = stage_mesh(rec, work, out, options)
+    measure(work, out, stats)
+    rec.progress("export", 0.2)
     glb = out / "model.glb"
     size = glb.stat().st_size
-    key = upload(glb, out / "stats.json")
-    rec.done("export", human_bytes(size))
-    return {"name": options["name"], "glbKey": key, "glbBytes": size,
-            "metrics": metrics_from(stats, frames, cameras, options)}
+    key = store(glb, f"{options['name']}.glb", "model/gltf-binary")
+    store(out / "stats.json", "stats.json", "application/json")
+    metrics = metrics_from(stats, frames, cameras, options)
+    record = save_record(rec, work, out, video, options, store, metrics)
+    rec.done("export", human_bytes(size) + (f", {len(record['steps'])} step pictures" if record else ""))
+    return {"name": options["name"], "glbKey": key, "glbBytes": size, "metrics": metrics}, record
 
 
 def main():
@@ -557,9 +675,9 @@ def main():
         options = json.loads(a.options)
         video = Path(a.local).resolve()
 
-        def upload(glb, stats):
-            print(f"[upload] {glb} ({glb.stat().st_size:,} bytes)")
-            return str(glb)
+        def store(path, name, kind):
+            print(f"[store] {name} ({path.stat().st_size:,} bytes, {kind})")
+            return str(path)
     else:
         import boto3
         job_id, bucket = os.environ["JOB_ID"], os.environ["BUCKET"]
@@ -573,22 +691,22 @@ def main():
         video = work / ("input" + Path(item["inputKey"]).suffix)
         s3.download_file(bucket, item["inputKey"], str(video))
 
-        def upload(glb, stats):
-            key = f"results/{job_id}/{options['name']}.glb"
-            s3.upload_file(str(glb), bucket, key, ExtraArgs={"ContentType": "model/gltf-binary"})
-            s3.upload_file(str(stats), bucket, f"results/{job_id}/stats.json",
-                           ExtraArgs={"ContentType": "application/json"})
+        def store(path, name, kind):
+            key = f"results/{job_id}/{name}"
+            s3.upload_file(str(path), bucket, key, ExtraArgs={"ContentType": kind})
             return key
 
     try:
         rec.status("processing")
-        result = process(rec, video, work, options, upload)
-        rec.finish(result)
+        result, record = process(rec, video, work, options, store)
+        rec.finish(result, record)
         print(json.dumps(result["metrics"], indent=1))
     except Cancelled:
         print("The scan was cancelled; stopping.")
     except ScanFailed as e:
         rec.fail(e.message)
+        record = save_record(rec, work, work / "out", video, options, store, error=e.message)
+        rec.keep(record)
     except Exception as e:  # noqa: BLE001 - report anything, then let Batch see the failure
         traceback.print_exc()
         try:

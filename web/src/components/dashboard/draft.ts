@@ -17,6 +17,9 @@ export interface Draft {
   scaleMode: "height" | "marker" | "default";
   height: string;
   heightUnit: "cm" | "in";
+  /** Optional ruler sizes in heightUnit, to check the model against. */
+  width: string;
+  depth: string;
   markerSide: string;
   triangles: string;
   textureSize: "1024" | "512";
@@ -39,6 +42,8 @@ export const emptyDraft: Draft = {
   scaleMode: "height",
   height: "",
   heightUnit: "cm",
+  width: "",
+  depth: "",
   markerSide: String(MARKER_SIDE_CM),
   triangles: String(MAX_TRIANGLES),
   textureSize: "1024",
@@ -56,7 +61,7 @@ export function nameFromFile(fileName: string) {
   );
 }
 
-export type DraftErrors = Partial<Record<"file" | "height" | "markerSide" | "triangles", string>>;
+export type DraftErrors = Partial<Record<"file" | "height" | "markerSide" | "measured" | "triangles", string>>;
 
 const positive = (s: string) => {
   const n = Number(s.replace(",", "."));
@@ -87,6 +92,16 @@ export function readDraft(d: Draft): { options: ScanOptions; scaleText: string }
     }
   }
 
+  let measured: ScanOptions["measured"];
+  if (d.scaleMode !== "default" && (d.width.trim() || d.depth.trim())) {
+    const [w, p] = [positive(d.width), positive(d.depth)];
+    if (!w || !p) errors.measured = "Write both the width and the depth, or leave both empty.";
+    else {
+      const metres = (n: number) => (d.heightUnit === "in" ? cmFromInches(n) : n) / 100;
+      measured = { widthM: metres(w), depthM: metres(p) };
+    }
+  }
+
   const tri = Number(d.triangles);
   if (!Number.isInteger(tri) || tri < 1000 || tri > MAX_TRIANGLES) {
     errors.triangles = "Write a whole number from 1,000 to 20,000.";
@@ -99,6 +114,7 @@ export function readDraft(d: Draft): { options: ScanOptions; scaleText: string }
       scale,
       triangleBudget: tri,
       textureSize: d.textureSize === "512" ? 512 : 1024,
+      ...(measured && { measured }),
     },
     scaleText,
   };

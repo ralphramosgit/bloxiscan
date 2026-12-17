@@ -20,6 +20,13 @@ export interface ScanOptions {
   triangleBudget: number;
   /** make_mesh.py --texture-size */
   textureSize: 512 | 1024;
+  /** Ruler sizes. They don't change the model: the finished one is checked against them. */
+  measured?: Measured;
+}
+
+export interface Measured {
+  widthM: number;
+  depthM: number;
 }
 
 export type StageId =
@@ -55,6 +62,17 @@ export interface ScanJob {
   result?: ScanResult;
   /** Set when status is "failed". */
   error?: { stage?: StageId; message: string };
+  /** Set once the scan is done or has failed: its row in the results table. */
+  scan?: ScanSummary;
+  /** Set with `scan`: a picture of every step the scan got through. */
+  steps?: StepPicture[];
+}
+
+export interface StepPicture {
+  id: string;
+  title: string;
+  caption: string;
+  url: string;
 }
 
 export interface ScanMetrics {
@@ -64,6 +82,8 @@ export interface ScanMetrics {
   holesFilled: number;
   /** Bounding box in metres, x (width), y (height, up), z (depth). */
   sizeM: [number, number, number];
+  /** Width and depth as a ruler measures them: the tightest rectangle seen from above, shorter side first. */
+  footprintM?: [number, number];
   scale: {
     mode: ScaleInput["mode"];
     /** COLMAP units -> metres. */
@@ -75,6 +95,17 @@ export interface ScanMetrics {
   frames: { video: number; sampled: number; kept: number };
   cameras: { registered: number; total: number; points: number; reprojectionErrorPx: number };
   carve?: { views: number; grid: [number, number, number]; voxels: number };
+  /** The model against frames held back from it (bloxiscan/score.py). Scans before 17 Dec 2026 have none. */
+  score?: {
+    /** Overlap of the model's outline and the real one, 0..1. */
+    iou: number;
+    /** How far apart the two outlines are, in mm on the object. */
+    outlineMm: number;
+    /** Textured model against the photo. */
+    psnrDb: number;
+    /** Frames held back. */
+    frames: number;
+  };
   /** make_mesh.py wall time. */
   meshSeconds: number;
 }
@@ -84,6 +115,30 @@ export interface ScanResult {
   glbUrl: string;
   glbBytes: number;
   metrics: ScanMetrics;
+}
+
+/** One finished or failed scan: a row of the results table. */
+export interface ScanSummary {
+  id: string;
+  name: string;
+  status: "done" | "failed";
+  /** Unix seconds. */
+  createdAt: number;
+  /** Processing time, all stages together. */
+  seconds: number;
+  metrics?: ScanMetrics;
+  measured?: Measured;
+  error?: { stage?: StageId; message: string };
+  thumbUrl?: string;
+  /** <name>_dataResults.zip: step pictures, frames, outlines, model and numbers. */
+  zip?: { url: string; bytes: number };
+}
+
+export interface ScanList {
+  /** Oldest first. */
+  scans: ScanSummary[];
+  /** Scans started since the daily count last reset, and when it resets (Unix seconds). */
+  today: { used: number; limit: number; resetsAt: number };
 }
 
 /** What signing in with Roblox gives the site: a one-time code, and the secret half of its PKCE pair. */
@@ -116,6 +171,8 @@ export interface ScanApi {
   createScan(args: CreateScanArgs): Promise<string>;
   getScan(jobId: string, signal?: AbortSignal): Promise<ScanJob>;
   cancelScan(jobId: string): Promise<void>;
+  /** Every finished or failed scan of the last 180 days. */
+  listScans(signal?: AbortSignal): Promise<ScanList>;
   /** The Roblox app's public client ID, or null while the backend has none. */
   robloxClientId(signal?: AbortSignal): Promise<string | null>;
   /** Uploads the finished GLB to the signed-in visitor's Roblox inventory. */

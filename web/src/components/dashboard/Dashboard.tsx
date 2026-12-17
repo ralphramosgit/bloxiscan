@@ -79,7 +79,7 @@ export function Dashboard() {
     scan.reset();
     setSubmitted(null);
     setDraft((d) =>
-      next === "same-object" ? { ...d, file: null, meta: null } : { ...d, file: null, meta: null, name: "", height: "" },
+      next === "same-object" ? { ...d, file: null, meta: null } : { ...d, file: null, meta: null, name: "", height: "", width: "", depth: "" },
     );
   };
 
@@ -120,7 +120,7 @@ export function Dashboard() {
           <ResultPanel
             className={`${styles.side} ${styles.swap}`}
             result={phase.result}
-            jobId={phase.job.id}
+            job={phase.job}
             onScanAnother={() => startOver("new-object")}
           />
         </>
